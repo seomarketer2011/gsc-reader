@@ -1,3 +1,4 @@
+import { keywordPatterns } from "@/lib/engine/keyword-patterns";
 import { absenceStatus, homeAbsenceView, homeRanksWithin, rankViews } from "@/lib/engine/rank-views";
 import { NextRequest, NextResponse } from "next/server";
 import { getServerClient } from "@/lib/supabase/server";
@@ -199,7 +200,11 @@ export async function GET(request: NextRequest) {
     return { k, check, town, ranked, hasHome: homeSet.size > 0, homeSet, home, overlap };
   });
 
+  const requestedPattern = request.nextUrl.searchParams.get("pattern");
+  const patterns = keywordPatterns(domains, keywords);
+  const pattern = requestedPattern && patterns.counts.has(requestedPattern) ? requestedPattern : "";
   const filtered = summarised.filter((s) => {
+    if (pattern && patterns.byKeyword.get(s.k.keyword) !== pattern) return false;
     if (q && !s.k.keyword.includes(q) && !s.k.location_name.toLowerCase().includes(q)) return false;
     if (rankView) return homeRanksWithin(s, rankView.cutoff);
     if (view === "missing" || view === "incomplete") return homeAbsenceView(s) === view;
@@ -258,6 +263,7 @@ export async function GET(request: NextRequest) {
   const today = new Date().toISOString().slice(0, 10);
   const slug = [
     campaign.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40),
+    pattern.replace(/[^a-z0-9]+/g, "-").replace(/-$/, ""),
     view !== "all" ? view : "",
     q ? q.replace(/[^a-z0-9]+/g, "-").slice(0, 30) : "",
   ]
