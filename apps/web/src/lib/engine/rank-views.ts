@@ -12,3 +12,17 @@ export function homeRanksWithin(
   return !!row.check && !row.check.error && !!row.home &&
     row.home.position >= 1 && row.home.position <= cutoff;
 }
+
+/** Applies only when the domain was absent from a successful search. */
+export function absenceStatus(organicCount: number | null) {
+  return organicCount !== null && organicCount >= 100 ? "not_ranking" : "coverage_incomplete";
+}
+
+export function homeAbsenceView(row: {
+  hasHome: boolean;
+  check: { error: string | null; organicCount: number | null } | null;
+  home: { position: number } | null;
+}) {
+  if (!row.hasHome || !row.check || row.check.error || row.home) return null;
+  return absenceStatus(row.check.organicCount) === "not_ranking" ? "missing" : "incomplete";
+}

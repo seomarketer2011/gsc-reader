@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { homeRanksWithin, rankViews } from "@/lib/engine/rank-views";
+import { absenceStatus, homeAbsenceView, homeRanksWithin, rankViews } from "@/lib/engine/rank-views";
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { Badge, Card, EmptyState, PageHeader, StatTile } from "@/components/ui";
@@ -1153,12 +1153,13 @@ export default async function RankTrackerPage({
       today: homeCheckedToday.filter(ranksWithin).length,
     };
   });
-  const homeMissing = withHome.filter((s) => !s.home).length;
+  const homeMissing = withHome.filter((s) => homeAbsenceView(s) === "missing").length;
+  const incomplete = withHome.filter((s) => homeAbsenceView(s) === "incomplete").length;
   const overlapRows = checkedRows.filter((s) => s.overlap.length > 0).length;
 
   const visible = qFiltered.filter((s) => {
     if (rankView) return homeRanksWithin(s, rankView.cutoff);
-    if (view === "missing") return s.hasHome && s.check && !s.check.error && !s.home;
+    if (view === "missing" || view === "incomplete") return homeAbsenceView(s) === view;
     if (view === "overlap") return s.overlap.length > 0;
     if (view === "failed") return Boolean(s.check?.error);
     if (view === "branded") return s.branded;
@@ -1396,7 +1397,7 @@ export default async function RankTrackerPage({
               detail={`Latest checks · Today (UTC): ${today} of ${homeCheckedToday.length}`}
             />
           ))}
-          <StatTile label="Home site not ranking" value={String(homeMissing)} detail={`${homeCheckedToday.filter((s) => !s.home).length} missing in today’s checks`} />
+          <StatTile label="Home site outside top 100" value={String(homeMissing)} detail={`${homeCheckedToday.filter((s) => homeAbsenceView(s) === "missing").length} missing in today’s checks`} />
           <StatTile label="Keywords with overlap" value={String(overlapRows)} detail={`${todayRows.filter((s) => s.overlap.length > 0).length} with overlap in today’s checks`} />
         </div>
       )}
@@ -1413,7 +1414,8 @@ export default async function RankTrackerPage({
             {rankViews.map(({ view: id, label, cutoff }) =>
               viewLink(id, `Home ${label}`, qFiltered.filter((s) => homeRanksWithin(s, cutoff)).length),
             )}
-            {viewLink("missing", "Home site missing", homeMissing)}
+            {viewLink("missing", "Outside top 100", homeMissing)}
+            {viewLink("incomplete", "Top 100 unconfirmed", incomplete)}
             {viewLink("overlap", "Overlap", overlapRows)}
             {brandSet.size > 0 && viewLink("branded", "Branded", qFiltered.filter((s) => s.branded).length)}
             {viewLink("failed", "Failed checks", summarised.filter((s) => s.check?.error).length)}
@@ -1517,7 +1519,11 @@ export default async function RankTrackerPage({
                               (home ? (
                                 <Badge tone={positionTone(home.position)}>home #{home.position}</Badge>
                               ) : (
-                                <Badge tone="warning">home site not ranking</Badge>
+                                <Badge tone="warning">
+                                  {absenceStatus(check.organicCount) === "not_ranking" ? "home outside top 100"
+                                    : check.organicCount === null ? "home not found · depth unknown"
+                                    : `home not found in ${check.organicCount} organic results`}
+                                </Badge>
                               ))}
                             {hasHome &&
                               !home &&
@@ -1669,7 +1675,7 @@ export default async function RankTrackerPage({
                         })}#kw-${k.id}`}
                         className="mt-2.5 block text-xs text-muted hover:text-ink"
                       >
-                        Top of the SERP · {notRankingCount} watched domains not ranking →
+                        Top of the SERP · {notRankingCount} watched domains absent from these results →
                       </Link>
                     ))}
                 </Card>

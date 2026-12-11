@@ -1,7 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { afterEach, expect, it, vi } from "vitest";
 import { collectSerpResults } from "../engine/serp";
-import { homeRanksWithin, rankViews } from "../engine/rank-views";
+import { homeAbsenceView, homeRanksWithin, rankViews } from "../engine/rank-views";
 
 const target = "BR2,England,United Kingdom";
 async function collect(status: number, retryCount = 0, echo = true, claimWon = true) {
@@ -76,4 +76,14 @@ it("lists every qualifying home rank in each inclusive view", () => {
   expect(rankViews.map(v => rows.filter(r => homeRanksWithin(r, v.cutoff)).length)).toEqual([7, 5, 3, 1]);
   expect(homeRanksWithin({ check: { error: "timeout" }, home: { position: 1 } }, 20)).toBe(false);
   expect(homeRanksWithin({ check: { error: null }, home: null }, 20)).toBe(false);
+});
+
+it("distinguishes a full top-100 miss from partial or unknown coverage", () => {
+  const missing = { hasHome: true, home: null, check: { error: null, organicCount: 100 } };
+  expect(homeAbsenceView(missing)).toBe("missing");
+  for (const organicCount of [99, 38, 0, null]) {
+    expect(homeAbsenceView({ ...missing, check: { error: null, organicCount } })).toBe("incomplete");
+  }
+  expect(homeAbsenceView({ ...missing, home: { position: 2 } })).toBeNull();
+  expect(homeAbsenceView({ ...missing, check: { error: "timeout", organicCount: 0 } })).toBeNull();
 });
