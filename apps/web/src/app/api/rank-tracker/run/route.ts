@@ -1,3 +1,4 @@
+import { postMissingLocations } from "@/lib/engine/rank-followups";
 import { NextResponse } from "next/server";
 import {
   collectSerpResults,
@@ -59,6 +60,27 @@ export async function POST(request: Request) {
   if (!service) return NextResponse.json({ error: "service key missing" }, { status: 500 });
   if (!dataForSeoConfigured()) {
     return NextResponse.json({ error: "DataForSEO credentials are not configured" }, { status: 500 });
+  }
+
+  const { data: followup, error: policyError } = await service.from("rank_location_followups")
+    .select("result_campaign").eq("result_campaign", campaignId).maybeSingle();
+  if (policyError) return NextResponse.json({ error: "Cannot verify this campaign's search-location settings" }, { status: 503 });
+  if (followup) {
+    const watched = await getWatchedDomains(service, orgId);
+    const ids = await fetchAllRows<{ id: string }>((from, to) => service.from("tracked_keywords")
+      .select("id").eq("campaign_id", campaignId).order("id").range(from, to));
+    await collectSerpResults(service, orgId, watched, 150, new Set(ids.map((k) => k.id)));
+    const posted = await postMissingLocations(service, orgId, campaignId);
+    const rows = await fetchAllRows<{ serp_checks: { error: string | null }[]; serp_task_queue: { id: string }[] }>(
+      (from, to) => service.from("tracked_keywords").select("serp_checks(error),serp_task_queue(id)")
+        .eq("campaign_id", campaignId).order("id").range(from, to),
+    );
+    const checked = rows.filter((row) => row.serp_checks.length > 0).length;
+    const processing = rows.filter((row) => row.serp_task_queue.length > 0).length;
+    return NextResponse.json({ checked, total: rows.length, processing, posted,
+      failed: rows.filter((row) => row.serp_checks.length && row.serp_checks.every((c) => c.error)).length,
+      done: posted === 0 && processing === 0,
+      notice: `Saved ${checked} alternate-location results · ${processing} in flight.` });
   }
 
   const today = new Date().toISOString().slice(0, 10);

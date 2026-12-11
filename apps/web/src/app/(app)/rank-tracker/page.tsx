@@ -831,6 +831,9 @@ export default async function RankTrackerPage({
   }
   const campaignId = campaign.id;
 
+  const { data: locationPolicy } = await c.supabase.from("rank_location_followups")
+    .select("source_campaign, result_campaign").or(`source_campaign.eq.${campaignId},result_campaign.eq.${campaignId}`).maybeSingle();
+  const alternateResults = locationPolicy?.result_campaign === campaignId;
   const todayStr = new Date().toISOString().slice(0, 10);
 
   const [keywords, watchDomains, { data: sites }] = await Promise.all([
@@ -1232,7 +1235,9 @@ export default async function RankTrackerPage({
     <div>
       <PageHeader
         title="Rank tracker"
-        subtitle={`${campaign.name} — one SERP check per keyword covers all ${watchedTotal} domains in this campaign at once. Checks run this campaign only, and only when you press “Check rankings now” — nothing runs on a schedule.`}
+        subtitle={alternateResults
+          ? `${campaign.name} · Each row shows the result from its own search location.`
+          : `${campaign.name} · Each keyword check covers all ${watchedTotal} domains in this campaign.`}
       >
         <span className="inline-flex items-center gap-2">
           {keywords.length > 0 && (
@@ -1286,6 +1291,17 @@ export default async function RankTrackerPage({
           </div>
         </details>
       </div>
+
+      {locationPolicy && (
+        <p className="mb-4 text-sm text-ink-2">
+          {alternateResults
+            ? "These checks run when a primary search returns no tracked sites. "
+            : "When no tracked site ranks, the tracker checks the remaining verified local search locations. "}
+          <Link className="text-series-1 hover:underline" href={`/rank-tracker?campaign=${alternateResults ? locationPolicy.source_campaign : locationPolicy.result_campaign}`}>
+            {alternateResults ? "View primary rankings" : "View alternate-location results"}
+          </Link>
+        </p>
+      )}
 
       {typeof params.migrated === "string" && (
         <Card className="mb-4 border-good/40 p-3 text-sm text-ink">
