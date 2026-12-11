@@ -1,3 +1,4 @@
+import { homeRanksWithin, rankViews } from "@/lib/engine/rank-views";
 import { NextRequest, NextResponse } from "next/server";
 import { getServerClient } from "@/lib/supabase/server";
 import { normaliseDomain } from "@/lib/engine/serp";
@@ -18,6 +19,7 @@ function esc(v: string | number | null | undefined): string {
 export async function GET(request: NextRequest) {
   const q = (request.nextUrl.searchParams.get("q") ?? "").trim().toLowerCase();
   const view = request.nextUrl.searchParams.get("view") ?? "all";
+  const rankView = rankViews.find((entry) => entry.view === view);
   const sort = request.nextUrl.searchParams.get("sort") ?? "az";
   const supabase = await getServerClient();
   const user = supabase ? (await supabase.auth.getUser()).data.user : null;
@@ -199,6 +201,7 @@ export async function GET(request: NextRequest) {
 
   const filtered = summarised.filter((s) => {
     if (q && !s.k.keyword.includes(q) && !s.k.location_name.toLowerCase().includes(q)) return false;
+    if (rankView) return homeRanksWithin(s, rankView.cutoff);
     if (view === "missing") return s.hasHome && s.check && !s.check.error && !s.home;
     if (view === "overlap") return s.overlap.length > 0;
     if (view === "failed") return Boolean(s.check?.error);
@@ -216,7 +219,7 @@ export async function GET(request: NextRequest) {
   const lines = [
     "keyword,location,checked,status,domain,domain_home_town,is_home,position,url,serp_results,searched_from",
   ];
-  for (const { k, check, ranked, homeSet } of filtered) {
+  for (const { k, check, ranked, homeSet, home } of filtered) {
     // How many organic results the SERP actually had, and where it was
     // really fetched from (blank = the keyword's own location) — a
     // "not_ranking" backed by a thin SERP is a measurement caveat, not a
@@ -233,7 +236,7 @@ export async function GET(request: NextRequest) {
       continue;
     }
     const rankedSet = new Set(ranked.map((r) => r.domain));
-    for (const r of ranked) {
+    for (const r of rankView && home ? [home] : ranked) {
       lines.push(
         [
           esc(k.keyword), esc(k.location_name), check.date, "ranked",
@@ -242,6 +245,7 @@ export async function GET(request: NextRequest) {
         ].join(","),
       );
     }
+    if (rankView) continue;
     // The keyword's own home site(s) missing from the organic top 100.
     for (const domain of homeSet) {
       if (!rankedSet.has(domain)) {

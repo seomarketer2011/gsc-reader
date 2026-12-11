@@ -53,7 +53,7 @@ export function RankCheckButton({
         });
         // An empty or non-JSON body (a mid-run server hiccup) is transient:
         // the run itself resumes on the next poll, so ride through it.
-        let data: { done?: boolean; checked?: number; total?: number; processing?: number; error?: string; warning?: string } | null = null;
+        let data: { done?: boolean; checked?: number; failed?: number; total?: number; processing?: number; error?: string; warning?: string } | null = null;
         try {
           data = await res.json();
         } catch {
@@ -74,7 +74,7 @@ export function RankCheckButton({
         if (cancelled.current) return;
         if (data.done) {
           setState("done");
-          setMessage(`All ${data.total} keywords checked.`);
+          setMessage(data.failed ? `Run finished · ${data.failed} failed of ${data.total} keywords.` : `All ${data.total} keywords checked.`);
           router.refresh();
           return;
         }

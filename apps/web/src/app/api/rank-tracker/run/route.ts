@@ -19,11 +19,12 @@ export const maxDuration = 300;
 const PAGE = 1000;
 
 async function fetchAllRows<T>(
-  build: (from: number, to: number) => PromiseLike<{ data: T[] | null }>,
+  build: (from: number, to: number) => PromiseLike<{ data: T[] | null; error?: { message: string } | null }>,
 ): Promise<T[]> {
   const out: T[] = [];
   for (let from = 0; ; from += PAGE) {
-    const { data } = await build(from, from + PAGE - 1);
+    const { data, error } = await build(from, from + PAGE - 1);
+    if (error) throw new Error(`Rank run: ${error.message}`);
     out.push(...(data ?? []));
     if (!data || data.length < PAGE) return out;
   }
@@ -118,10 +119,10 @@ export async function POST(request: Request) {
   // another campaign must not keep this button spinning (or, worse, make it
   // report "done" off someone else's numbers).
   const [checkedNow, stillQueued] = await Promise.all([
-    fetchAllRows<{ keyword_id: string }>((from, to) =>
+    fetchAllRows<{ keyword_id: string; error: string | null }>((from, to) =>
       service
         .from("serp_checks")
-        .select("keyword_id")
+        .select("keyword_id, error")
         .eq("organisation_id", orgId)
         .eq("check_date", today)
         .order("keyword_id")
@@ -142,6 +143,7 @@ export async function POST(request: Request) {
   return NextResponse.json({
     done: processing === 0 && toPost.length - posted === 0 && checkedCount >= total,
     checked: checkedCount,
+    failed: checkedNow.filter((r) => mine.has(r.keyword_id) && r.error).length,
     total,
     posted,
     processing,
