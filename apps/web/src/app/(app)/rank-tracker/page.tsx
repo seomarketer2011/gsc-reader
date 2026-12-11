@@ -1,4 +1,6 @@
 import Link from "next/link";
+import { RankTrackerSelect } from "@/components/RankTrackerSelect";
+import { keywordPatterns, patternLabel } from "@/lib/engine/keyword-patterns";
 import { absenceStatus, homeAbsenceView, homeRanksWithin, rankViews } from "@/lib/engine/rank-views";
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
@@ -1135,11 +1137,12 @@ export default async function RankTrackerPage({
 
   // The text filter narrows EVERYTHING — stat tiles and view counts included —
   // so filtering to e.g. "plaistow" turns the tiles into that slice's summary.
-  const qFiltered = q
-    ? summarised.filter(
-        (s) => s.k.keyword.includes(q) || s.k.location_name.toLowerCase().includes(q),
-      )
-    : summarised;
+  const patterns = keywordPatterns(watchDomains, keywords);
+  const pattern = typeof params.pattern === "string" && patterns.counts.has(params.pattern) ? params.pattern : "";
+  const qFiltered = summarised.filter(({ k }) =>
+    (!pattern || patterns.byKeyword.get(k.keyword) === pattern) &&
+    (!q || k.keyword.includes(q) || k.location_name.toLowerCase().includes(q)),
+  );
 
   const checkedRows = qFiltered.filter((s) => s.check && !s.check.error);
   const todayRows = checkedRows.filter((s) => s.check?.date === todayStr);
@@ -1195,6 +1198,7 @@ export default async function RankTrackerPage({
   const linkParams = (overrides: Record<string, string>) => {
     const merged: Record<string, string> = {
       campaign: campaignId,
+      ...(pattern ? { pattern } : {}),
       ...(q ? { q } : {}),
       ...(view !== "all" ? { view } : {}),
       ...(sort !== "az" ? { sort } : {}),
@@ -1236,6 +1240,7 @@ export default async function RankTrackerPage({
               href={`/api/rank-tracker/export${(() => {
                 const p = new URLSearchParams({
                   campaign: campaignId,
+                  ...(pattern ? { pattern } : {}),
                   ...(q ? { q } : {}),
                   ...(view !== "all" ? { view } : {}),
                   ...(sort !== "az" ? { sort } : {}),
@@ -1245,29 +1250,33 @@ export default async function RankTrackerPage({
               title="Exports exactly what you're viewing — campaign, filter, view and order included"
               className="rounded-md border border-edge px-3 py-1.5 text-sm font-medium text-ink hover:bg-page"
             >
-              Export CSV{q || view !== "all" ? " (filtered)" : ""}
+              Export CSV{pattern || q || view !== "all" ? " (filtered)" : ""}
             </a>
           )}
+          {pattern && <span className="text-xs text-muted">Run covers all {keywords.length} campaign keywords</span>}
           <RankCheckButton key={campaignId} keywordCount={keywords.length} campaignId={campaignId} inFlight={inFlight} />
         </span>
       </PageHeader>
 
       {/* ── Campaign switcher ── */}
       <div className="mb-4 flex flex-wrap items-center gap-2 text-sm">
-        <span className="text-muted">Campaign</span>
-        {campaigns.map((x) => (
-          <Link
-            key={x.id}
-            href={`/rank-tracker?campaign=${x.id}`}
-            className={`rounded-md border px-2 py-1 ${
-              x.id === campaignId
-                ? "border-series-1 bg-page font-medium text-series-1"
-                : "border-edge text-ink-2 hover:text-ink"
-            }`}
-          >
-            {x.name}
-          </Link>
-        ))}
+        <RankTrackerSelect
+          label="Campaign"
+          value={`/rank-tracker?campaign=${campaignId}`}
+          options={campaigns.map((x) => ({ label: x.name, href: `/rank-tracker?campaign=${x.id}` }))}
+        />
+        {keywords.length > 0 && (
+          <RankTrackerSelect
+            label="Keyword pattern"
+            value={linkParams({ pattern })}
+            options={[
+              { label: `All patterns (${keywords.length})`, href: linkParams({ pattern: "" }) },
+              ...Array.from(patterns.counts).sort(([a], [b]) => a.localeCompare(b)).map(([key, count]) => ({
+                label: `${patternLabel(key, campaign.name)} (${count})`, href: linkParams({ pattern: key }),
+              })),
+            ]}
+          />
+        )}
         <details className="relative">
           <summary className="cursor-pointer select-none rounded-md border border-edge px-2 py-1 text-muted hover:text-ink">
             + New
@@ -1418,10 +1427,11 @@ export default async function RankTrackerPage({
             {viewLink("incomplete", "Top 100 unconfirmed", incomplete)}
             {viewLink("overlap", "Overlap", overlapRows)}
             {brandSet.size > 0 && viewLink("branded", "Branded", qFiltered.filter((s) => s.branded).length)}
-            {viewLink("failed", "Failed checks", summarised.filter((s) => s.check?.error).length)}
+            {viewLink("failed", "Failed checks", qFiltered.filter((s) => s.check?.error).length)}
             <span className="ml-auto flex items-center gap-2">
               <form method="GET" className="flex items-center gap-2">
                 <input type="hidden" name="campaign" value={campaignId} />
+                {pattern && <input type="hidden" name="pattern" value={pattern} />}
                 {view !== "all" && <input type="hidden" name="view" value={view} />}
                 {sort !== "az" && <input type="hidden" name="sort" value={sort} />}
                 <input
@@ -1667,6 +1677,7 @@ export default async function RankTrackerPage({
                       <Link
                         href={`/rank-tracker?${new URLSearchParams({
                           campaign: campaignId,
+                          ...(pattern ? { pattern } : {}),
                           ...(q ? { q } : {}),
                           ...(view !== "all" ? { view } : {}),
                           ...(sort !== "az" ? { sort } : {}),
@@ -1688,6 +1699,7 @@ export default async function RankTrackerPage({
                 <Link
                   href={`/rank-tracker?${new URLSearchParams({
                     campaign: campaignId,
+                    ...(pattern ? { pattern } : {}),
                     ...(q ? { q } : {}),
                     ...(view !== "all" ? { view } : {}),
                     ...(sort !== "az" ? { sort } : {}),
