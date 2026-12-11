@@ -15,10 +15,7 @@ export interface TrackedKeyword {
   location_name: string;
 }
 
-/** Below this many organic results a SERP is considered degenerate — some
- * postcode-district geo-targets make Google return a thin, filtered SERP
- * (Facebook/directory-dominated) that hides watched sites a town-level
- * SERP shows. Collection re-checks such keywords from the town. */
+/** Flag a shallow result in the dashboard without changing the search location. */
 export const THIN_SERP_THRESHOLD = 50;
 
 export interface WatchedDomain {
@@ -397,10 +394,16 @@ async function fetchSerp(keyword: string, locationName: string): Promise<SerpIte
     }
     const data = await res.json();
     const task = data.tasks?.[0];
+    if (task?.data?.resolve_poisoned_results === false ||
+        (task?.data?.location_name && task.data.location_name !== locationName)) {
+      lastTransient = new Error("Provider settings differ from the protected location request");
+      continue;
+    }
     if (task?.status_code !== 20000) {
       const code = Number(task?.status_code ?? 0);
       const error = new Error(`DataForSEO task ${code}: ${task?.status_message}`);
-      if ((code >= 40100 && code < 40200) || code >= 50000) {
+      if (code === 40102) return [];
+      if (retryableSerpCode(code)) {
         lastTransient = error;
         continue;
       }
@@ -529,6 +532,7 @@ export async function postSerpTasks(
   service: SupabaseClient,
   orgId: string,
   keywords: TrackedKeyword[],
+  submissionAttempt = 0,
 ): Promise<number> {
   let posted = 0;
   for (let i = 0; i < keywords.length; i += TASK_POST_BATCH) {
@@ -563,12 +567,19 @@ export async function postSerpTasks(
       }
     }
     if (!data) throw lastError ?? new Error("DataForSEO task_post failed");
-    const rows: { organisation_id: string; keyword_id: string; task_id: string }[] = [];
+    const rows = [];
+    const rejectedTemporarily: TrackedKeyword[] = [];
+    const requested = new Map(batch.map((k) => [k.id, k]));
     for (const t of data.tasks ?? []) {
       const keywordId = t.data?.tag as string | undefined;
-      if (!keywordId) continue;
+      const keyword = keywordId ? requested.get(keywordId) : undefined;
+      if (!keywordId || !keyword) continue;
       if (t.status_code === 20100 && t.id) {
-        rows.push({ organisation_id: orgId, keyword_id: keywordId, task_id: t.id as string });
+        rows.push({ organisation_id: orgId, keyword_id: keywordId, task_id: t.id,
+          request_keyword: keyword.keyword, request_location: keyword.location_name,
+          retry_count: 0, retry_started_at: null, posted_at: new Date().toISOString() });
+      } else if (submissionAttempt < MAX_TASK_RETRIES && retryableSerpCode(t.status_code ?? 0)) {
+        rejectedTemporarily.push(keyword);
       } else {
         await recordCheckError(service, orgId, keywordId, `task_post ${t.status_code}: ${t.status_message}`);
       }
@@ -582,6 +593,10 @@ export async function postSerpTasks(
       if (error) console.error("serp post: queue upsert failed:", error.message);
       posted += rows.length;
     }
+    if (rejectedTemporarily.length) {
+      await new Promise((resolve) => setTimeout(resolve, 1500 * (submissionAttempt + 1)));
+      posted += await postSerpTasks(service, orgId, rejectedTemporarily, submissionAttempt + 1);
+    }
   }
   return posted;
 }
@@ -591,6 +606,54 @@ interface QueueRow {
   keyword_id: string;
   task_id: string;
   posted_at: string;
+  request_keyword?: string | null;
+  request_location?: string | null;
+  retry_count?: number;
+  retry_started_at?: string | null;
+}
+
+const MAX_TASK_RETRIES = 2;
+const RETRY_LEASE_MS = 5 * 60000;
+
+export function retryableSerpCode(code: number) {
+  return [40101, 40103, 40105, 50000, 50301, 50302, 50303, 50401, 50402].includes(code);
+}
+
+/** True when the row was requeued or another collector owns it.
+ * Claim before spending so the browser and cron cannot both post a retry. */
+async function retryFailedTask(service: SupabaseClient, row: QueueRow): Promise<boolean> {
+  if (!row.id || !row.request_location || !row.request_keyword) return false;
+  if (row.retry_started_at && Date.now() - Date.parse(row.retry_started_at) < RETRY_LEASE_MS) return true;
+  const count = row.retry_count ?? 0;
+  if (count >= MAX_TASK_RETRIES) return false;
+  const { data, error } = await service.from("serp_task_queue")
+    .update({ retry_count: count + 1, retry_started_at: new Date().toISOString() })
+    .eq("id", row.id).eq("task_id", row.task_id).eq("retry_count", count).select("id");
+  if (error) throw new Error(`SERP retry claim: ${error.message}`);
+  if (!data?.length) return true;
+
+  // A lost response leaves the lease on the original row. A later pass can
+  // recover after it expires, still subject to the persisted retry limit.
+  let response;
+  try {
+    const res = await fetch("https://api.dataforseo.com/v3/serp/google/organic/task_post", {
+      method: "POST",
+      headers: { Authorization: `Basic ${dfsAuth()}`, "Content-Type": "application/json" },
+      body: JSON.stringify([{ ...organicTask(row.request_keyword, row.request_location), priority: 1, tag: row.keyword_id }]),
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) return res.status === 408 || res.status === 429 || res.status >= 500;
+    response = await res.json();
+  } catch {
+    return true;
+  }
+  const task = response.tasks?.[0];
+  if (task?.status_code !== 20100 || !task.id) return retryableSerpCode(task?.status_code ?? response.status_code);
+  const saved = await service.from("serp_task_queue")
+    .update({ task_id: task.id, posted_at: new Date().toISOString(), retry_started_at: null })
+    .eq("id", row.id).eq("task_id", row.task_id).eq("retry_count", count + 1);
+  if (saved.error) throw new Error(`SERP retry save: ${saved.error.message}`);
+  return true;
 }
 
 /**
@@ -613,12 +676,13 @@ export async function collectSerpResults(
 ): Promise<{ collected: number; failed: number; remaining: number }> {
   const queue: QueueRow[] = [];
   for (let from = 0; ; from += QUEUE_PAGE) {
-    const { data } = await service
+    const { data, error } = await service
       .from("serp_task_queue")
-      .select("id, keyword_id, task_id, posted_at")
+      .select("id, keyword_id, task_id, posted_at, request_keyword, request_location, retry_count, retry_started_at")
       .eq("organisation_id", orgId)
       .order("posted_at")
       .range(from, from + QUEUE_PAGE - 1);
+    if (error) throw new Error(`SERP queue: ${error.message}`);
     queue.push(...((data ?? []) as QueueRow[]));
     if (!data || data.length < QUEUE_PAGE) break;
   }
@@ -631,6 +695,7 @@ export async function collectSerpResults(
   });
   const readyIds: string[] = [];
   const nowIso = new Date().toISOString();
+  const queuedKeywords = new Set(queue.map((r) => r.keyword_id));
   if (readyRes.ok) {
     const readyData = await readyRes.json();
     for (const r of readyData.tasks?.[0]?.result ?? []) {
@@ -638,7 +703,7 @@ export async function collectSerpResults(
       if (!id) continue;
       if (byTaskId.has(id)) {
         readyIds.push(id);
-      } else if (r.tag && keywordIds?.has(r.tag as string)) {
+      } else if (r.tag && !queuedKeywords.has(r.tag) && keywordIds?.has(r.tag as string)) {
         // Orphan: finished task tagged with one of our keywords but no queue
         // row — synthesise one in memory so it's collected and stored.
         byTaskId.set(id, { id: "", keyword_id: r.tag as string, task_id: id, posted_at: nowIso });
@@ -657,43 +722,69 @@ export async function collectSerpResults(
   // Fetch results in parallel, then write everything in a handful of BATCHED
   // database calls — this is what lets one pass swallow hundreds of results
   // without hitting Worker subrequest limits.
-  const successes: { row: QueueRow; items: SerpItem[]; postedLocation: string }[] = [];
-  const failures: { row: QueueRow; message: string }[] = [];
+  const successes: { row: QueueRow; items: SerpItem[]; postedLocation: string; protectionEcho: boolean | null }[] = [];
+  const failures: { row: QueueRow; message: string; retryable?: boolean }[] = [];
   const PARALLEL = 10;
   for (let i = 0; i < toFetch.length; i += PARALLEL) {
     await Promise.all(
       toFetch.slice(i, i + PARALLEL).map(async (taskId) => {
         const row = byTaskId.get(taskId)!;
-        const res = await fetch(
-          `https://api.dataforseo.com/v3/serp/google/organic/task_get/regular/${taskId}`,
-          { headers: { Authorization: `Basic ${dfsAuth()}` } },
-        );
-        if (!res.ok) return; // transient — try again next collect
-        const data = await res.json();
-        const task = data.tasks?.[0];
-        const code = Number(task?.status_code ?? 0);
-        if (code === 20000) {
+        let task;
+        const expired = now - Date.parse(row.posted_at) > 24 * 3600000;
+        try {
+          const res = await fetch(
+            `https://api.dataforseo.com/v3/serp/google/organic/task_get/regular/${taskId}`,
+            { headers: { Authorization: `Basic ${dfsAuth()}` }, signal: AbortSignal.timeout(20000) },
+          );
+          if (!res.ok) {
+            if (res.status === 429 || res.status === 408 || res.status >= 500) throw new Error("temporarily unavailable");
+            failures.push({ row, message: `DataForSEO HTTP ${res.status}` });
+            return;
+          }
+          const data = await res.json();
+          task = data.tasks?.[0];
+          if (!task) {
+            if (data.status_code && data.status_code !== 20000 && !retryableSerpCode(data.status_code)) {
+              failures.push({ row, message: `DataForSEO ${data.status_code}: ${data.status_message}` });
+              return;
+            }
+            throw new Error("missing task response");
+          }
+        } catch {
+          if (expired) failures.push({ row, message: "Result retrieval timed out", retryable: true });
+          return; // Poll the same task first, without paying for a new search.
+        }
+        // Old queue rows may predate request snapshots. Only retry from
+        // their original echoed request, never from a guessed location.
+        row.request_keyword ??= task.data?.keyword;
+        row.request_location ??= task.data?.location_name;
+        const code = Number(task.status_code);
+        if (code === 20000 || code === 40102) {
+          if (task.data?.resolve_poisoned_results === false ||
+              (row.request_location && task.data?.location_name && task.data.location_name !== row.request_location)) {
+            failures.push({ row, retryable: true, message: "Provider settings differ from the protected location request" });
+            return;
+          }
           let items: SerpItem[];
           try {
-            items = organicItems(task.result);
+            items = code === 40102 ? [] : organicItems(task.result);
           } catch (error) {
-            failures.push({ row, message: error instanceof Error ? error.message : "Invalid SERP" });
+            failures.push({ row, message: error instanceof Error ? error.message : "Invalid SERP", retryable: true });
             return;
           }
           successes.push({
             row,
             items,
-            // Where this SERP was fetched from — differs from the keyword's
-            // stored location when this task was a thin-SERP fallback.
+            protectionEcho: typeof task.data?.resolve_poisoned_results === "boolean" ? task.data.resolve_poisoned_results : null,
             postedLocation: typeof task.data?.location_name === "string" ? task.data.location_name : "",
           });
         } else if (code === 20100 || code === 40601 || code === 40602 || code === 40603) {
           // Still queued/processing (or briefly unfindable) — expire after 24h.
-          if (now - new Date(row.posted_at).getTime() > 24 * 3600000) {
-            failures.push({ row, message: `task expired (${code}: ${task?.status_message})` });
+          if (expired) {
+            failures.push({ row, retryable: true, message: `task expired (${code}: ${task?.status_message})` });
           }
         } else {
-          failures.push({ row, message: `DataForSEO task ${code}: ${task?.status_message}` });
+          failures.push({ row, retryable: retryableSerpCode(code), message: `DataForSEO task ${code}: ${task?.status_message}` });
         }
       }),
     );
@@ -705,88 +796,18 @@ export async function collectSerpResults(
   const uniqueSuccesses = successes.filter(
     (s) => !seenKeyword.has(s.row.keyword_id) && (seenKeyword.add(s.row.keyword_id), true),
   );
-  const uniqueFailures = failures.filter(
+  const failedKeywords = failures.filter(
     (f) => !seenKeyword.has(f.row.keyword_id) && (seenKeyword.add(f.row.keyword_id), true),
   );
 
-  // ── Thin-SERP fallback ──────────────────────────────────────────────
-  // A degenerate district SERP (a fraction of the requested depth) hides
-  // watched sites that a town-level SERP shows. When a keyword's OWN
-  // location produced a thin SERP and its district maps to a town that
-  // DataForSEO knows, the keyword is re-posted from the town; that result
-  // replaces this one through the same-day upsert. A fallback result is
-  // never itself re-posted (its posted location differs from the stored
-  // one), so a keyword costs at most one extra check per day.
-  const fallbackKeywords = new Set<string>();
-  // Keyword rows for everything collected — the thin-SERP fallback needs
-  // them, and so does persisting a healthy fallback location below.
-  const kwById = new Map<string, TrackedKeyword>();
-  try {
-    const allIds = uniqueSuccesses.map((s) => s.row.keyword_id);
-    for (let i = 0; i < allIds.length; i += 100) {
-      const { data } = await service
-        .from("tracked_keywords")
-        .select("id, keyword, location_name")
-        .in("id", allIds.slice(i, i + 100));
-      for (const k of (data ?? []) as TrackedKeyword[]) kwById.set(k.id, k);
+  const uniqueFailures = [];
+  let retryCandidates = 0;
+  for (const failure of failedKeywords) {
+    if (failure.retryable) {
+      if (retryCandidates++ >= 20) continue; // leave the rest for the next collector pass
+      if (await retryFailedTask(service, failure.row)) continue;
     }
-  } catch (e) {
-    console.error("serp collect: keyword rows load failed:", e instanceof Error ? e.message : e);
-  }
-  const thinPrimary = uniqueSuccesses.filter((s) => s.items.length < THIN_SERP_THRESHOLD);
-  if (thinPrimary.length > 0 && kwById.size > 0) {
-    try {
-      // District -> every campaign town that shares it. A keyword on a
-      // SHARED district still falls back when its own town is readable from
-      // the keyword text ("locksmith plaistow" on BR1 -> Plaistow); only
-      // keywords naming no town (or several) keep the district result.
-      const townsByDistrict = new Map<string, string[]>();
-      for (let from = 0; ; from += QUEUE_PAGE) {
-        const { data } = await service
-          .from("tracked_domains")
-          .select("location, serp_location")
-          .eq("organisation_id", orgId)
-          .order("id")
-          .range(from, from + QUEUE_PAGE - 1);
-        for (const d of (data ?? []) as { location: string | null; serp_location: string | null }[]) {
-          const pc = d.serp_location?.split(",")[0].trim().toLowerCase();
-          const town = d.location?.trim();
-          if (!pc || !town || !/^[a-z]{1,2}\d{1,2}[a-z]?$/.test(pc)) continue;
-          const list = townsByDistrict.get(pc) ?? [];
-          if (!list.some((t) => t.toLowerCase() === town.toLowerCase())) list.push(town);
-          townsByDistrict.set(pc, list);
-        }
-        if (!data || data.length < QUEUE_PAGE) break;
-      }
-      const locations = await fetchUkLocations();
-      const toFallback: TrackedKeyword[] = [];
-      for (const s of thinPrimary) {
-        const kw = kwById.get(s.row.keyword_id);
-        if (!kw) continue;
-        if (s.postedLocation && s.postedLocation !== kw.location_name) continue; // already the fallback
-        const district = kw.location_name.split(",")[0].trim().toLowerCase();
-        if (!/^[a-z]{1,2}\d{1,2}[a-z]?$/.test(district)) continue; // not a district checkpoint
-        const towns = townsByDistrict.get(district) ?? [];
-        let town: string | null = towns.length === 1 ? towns[0] : null;
-        if (!town && towns.length > 1) {
-          const text = kw.keyword.toLowerCase();
-          const matches = towns.filter((t) => text.includes(t.toLowerCase()));
-          if (matches.length === 1) town = matches[0];
-        }
-        if (!town) continue;
-        const name = await resolveTownForDistrict(locations, town, district);
-        if (!name || name === kw.location_name) continue;
-        toFallback.push({ id: kw.id, keyword: kw.keyword, location_name: name });
-      }
-      if (toFallback.length > 0) {
-        await postSerpTasks(service, orgId, toFallback);
-        for (const k of toFallback) fallbackKeywords.add(k.id);
-        console.log(`serp collect: thin SERPs — re-posted ${toFallback.length} keyword(s) from town-level locations`);
-      }
-    } catch (e) {
-      // The thin result is stored either way; the fallback is best-effort.
-      console.error("serp collect: thin-SERP fallback failed:", e instanceof Error ? e.message : e);
-    }
+    uniqueFailures.push(failure);
   }
 
   const byDomain = new Map(watched.map((w) => [w.domain, w]));
@@ -861,6 +882,7 @@ export async function collectSerpResults(
       organisation_id: orgId,
       keyword_id: s.row.keyword_id,
       posted_location: s.postedLocation || null,
+      resolve_poisoned_results_echo: s.protectionEcho,
       device: "mobile",
       organic_count: s.items.length,
       rankings_count: rankedByKw.get(s.row.keyword_id)?.length ?? 0,
@@ -933,51 +955,21 @@ export async function collectSerpResults(
         .eq("check_date", today);
     }
   }
-  // A healthy result fetched from a FALLBACK location becomes the keyword's
-  // stored location: future runs then check the town directly — one check,
-  // the SERP real searchers see — instead of re-paying a thin district
-  // check plus a fallback every run. STRICTLY district -> town: a healthy
-  // district result collected after a mid-flight migration must never
-  // overwrite a town target back to its district. A unique collision (the
-  // same keyword already tracked at that location) just keeps the old one.
-  const isDistrictLocation = (s: string) => /^[a-z]{1,2}\d{1,2}[a-z]?$/i.test(s.split(",")[0].trim());
-  let persisted = 0;
-  for (const s of uniqueSuccesses) {
-    if (unwritten.has(s.row.keyword_id) || rankingsFailed.has(s.row.keyword_id)) continue;
-    const kw = kwById.get(s.row.keyword_id);
-    if (!kw || !s.postedLocation || s.postedLocation === kw.location_name) continue;
-    if (!isDistrictLocation(kw.location_name) || isDistrictLocation(s.postedLocation)) continue;
-    if (s.items.length < THIN_SERP_THRESHOLD) continue;
-    const { error } = await service
-      .from("tracked_keywords")
-      .update({ location_name: s.postedLocation, location_valid: true })
-      .eq("id", s.row.keyword_id);
-    if (!error) persisted++;
-  }
-  if (persisted > 0) {
-    console.log(`serp collect: persisted ${persisted} fallback location(s) onto their keywords`);
-  }
-
-  // Clear ALL processed queue rows (including a double-post's extra row);
-  // synthetic orphan rows have no database id to delete. A keyword whose
-  // fallback was just posted keeps its queue row — the upsert re-pointed it
-  // at the new task, and deleting it would orphan that task.
-  const doneRowIds = [...successes, ...failures]
+  const doneTaskIds = [...successes, ...uniqueFailures]
     .filter(
       (s) =>
         s.row.id &&
         !unwritten.has(s.row.keyword_id) &&
-        !rankingsFailed.has(s.row.keyword_id) &&
-        !fallbackKeywords.has(s.row.keyword_id),
+        !rankingsFailed.has(s.row.keyword_id),
     )
-    .map((s) => s.row.id);
-  for (let i = 0; i < doneRowIds.length; i += CHUNK) {
-    await service.from("serp_task_queue").delete().in("id", doneRowIds.slice(i, i + CHUNK));
+    .map((s) => s.row.task_id);
+  for (let i = 0; i < doneTaskIds.length; i += CHUNK) {
+    await service.from("serp_task_queue").delete().eq("organisation_id", orgId).in("task_id", doneTaskIds.slice(i, i + CHUNK));
   }
 
   const collected = successIds.filter((id) => !rankingsFailed.has(id)).length;
   const failedWritten = uniqueFailures.filter((f) => !unwritten.has(f.row.keyword_id)).length;
-  const remaining = Math.max(0, queue.length - doneRowIds.length);
+  const remaining = Math.max(0, queue.length - doneTaskIds.length);
   console.log(
     `serp collect: queue=${queue.length} ready=${readyIds.length} stale=${stale.length} fetched=${toFetch.length} collected=${collected} failed=${failedWritten} remaining=${remaining}`,
   );

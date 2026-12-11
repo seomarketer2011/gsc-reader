@@ -217,9 +217,8 @@ analysis and rank checks all happen only when their button in the app is
 pressed. `wrangler.jsonc` declares exactly one trigger:
 
 - **`*/5 * * * *` → `/api/cron/ranks`.** Collects finished DataForSEO tasks
-  and nothing else — it never posts a task, so it cannot spend money on its
-  own. It exists so a rank check started in the app can be left to finish
-  after the tab is closed. Exits immediately when nothing is in flight.
+  and can resubmit a failed task up to twice at its original location.
+  Collection continues after the tab is closed. Exits immediately when nothing is in flight.
 
 `worker-entry.mjs` `scheduled()` POSTs to that route with the
 `x-cron-secret` header; both cron routes reject any call without the correct

@@ -1,18 +1,17 @@
 import Link from "next/link";
+import { absenceStatus, homeAbsenceView, homeRanksWithin, rankViews } from "@/lib/engine/rank-views";
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { Badge, Card, EmptyState, PageHeader, StatTile } from "@/components/ui";
 import { PendingButton } from "@/components/PendingButton";
 import { RankCheckButton } from "@/components/RankCheckButton";
 import { getServerClient } from "@/lib/supabase/server";
-import { getVolumes } from "@/lib/engine/volumes";
 import {
   fetchUkLocations,
   normaliseDomain,
   resolveBoroughForLocation,
   resolveLocation,
   resolveTownForDistrict,
-  serperTop20,
   THIN_SERP_THRESHOLD,
   TopResult,
 } from "@/lib/engine/serp";
@@ -99,23 +98,6 @@ function buildDistrictTowns(
     towns.set(pc, set);
   }
   return new Map([...towns.entries()].map(([pc, s]) => [pc, [...s]]));
-}
-
-/** True when a keyword sits on a district shared by several towns AND its
- * own town cannot be read from the keyword text — the collection fallback
- * then has no safe town to use, so a thin result is final. Keywords naming
- * exactly one of the district's towns fall back per keyword and stay
- * re-checkable. */
-function unsplittableOnDistrict(
-  districtTowns: Map<string, string[]>,
-  keyword: string,
-  locationName: string,
-): boolean {
-  const district = locationName.split(",")[0].trim().toLowerCase();
-  const towns = districtTowns.get(district);
-  if (!towns || towns.length <= 1) return false;
-  const text = keyword.toLowerCase();
-  return towns.filter((t) => text.includes(t)).length !== 1;
 }
 
 const titleCase = (s: string) =>
@@ -457,7 +439,7 @@ async function revalidateLocations(formData: FormData) {
  * and often draw a degraded, directory-only SERP no real user sees;
  * town-level targets match what people in the area actually get. Towns that
  * don't resolve (missing or ambiguous in DataForSEO's list) keep their
- * district — the thin-SERP fallback still covers those. */
+ * district. */
 async function migrateCheckpointsToTowns(formData: FormData) {
   "use server";
   const c = await callerCampaign(formData);
@@ -609,7 +591,7 @@ async function migrateCheckpointsToTowns(formData: FormData) {
  * between runs the way per-town fallbacks can — so run-to-run movement is
  * rank movement, not vantage movement. Keywords whose town cannot be
  * resolved to exactly one borough (ambiguous names shared by two boroughs)
- * keep their current location and the thin-SERP fallback. Idempotent.
+ * keep their current location. Idempotent.
  */
 async function pinToBoroughs(formData: FormData) {
   "use server";
@@ -746,422 +728,6 @@ async function deleteAllKeywords(formData: FormData) {
   revalidatePath("/rank-tracker");
 }
 
-/** Unlocks this campaign's failed checks for today so "Check rankings now"
- * retries them. serp_checks hangs off keywords, so the campaign filter is a
- * keyword-id list — chunked to keep the request URL sane. */
-async function retryFailedChecks(formData: FormData) {
-  "use server";
-  const c = await callerCampaign(formData);
-  if (!c) return;
-  const today = new Date().toISOString().slice(0, 10);
-  const keywordIds = await fetchAllRows<{ id: string }>((from, to) =>
-    c.supabase
-      .from("tracked_keywords")
-      .select("id")
-      .eq("campaign_id", c.campaignId)
-      .order("id")
-      .range(from, to),
-  );
-  for (let i = 0; i < keywordIds.length; i += 100) {
-    await c.supabase
-      .from("serp_checks")
-      .delete()
-      .eq("check_date", today)
-      .not("error", "is", null)
-      .in(
-        "keyword_id",
-        keywordIds.slice(i, i + 100).map((k) => k.id),
-      );
-  }
-  revalidatePath("/rank-tracker");
-}
-
-/** Deletes today's ranking-less checks for this campaign so "Check rankings
- * now" redoes them — the recovery for a collection pass whose watch-list
- * lookup or rankings write failed, which stores every keyword as "checked,
- * nothing ranks" with no error to retry by. For a campaign that watches
- * domains, re-checking a genuinely all-absent SERP merely reconfirms it. */
-async function recheckMissingRankings(formData: FormData) {
-  "use server";
-  const c = await callerCampaign(formData);
-  if (!c) return;
-  const today = new Date().toISOString().slice(0, 10);
-  const keywordRows = await fetchAllRows<{ id: string; keyword: string; location_name: string }>((from, to) =>
-    c.supabase
-      .from("tracked_keywords")
-      .select("id, keyword, location_name")
-      .eq("campaign_id", c.campaignId)
-      .order("id")
-      .range(from, to),
-  );
-  const kwRowById = new Map(keywordRows.map((k) => [k.id, k]));
-  const rrDomains = await fetchAllRows<{ location: string | null; serp_location: string | null }>(
-    (from, to) =>
-      c.supabase
-        .from("tracked_domains")
-        .select("location, serp_location")
-        .eq("campaign_id", c.campaignId)
-        .order("id")
-        .range(from, to),
-  );
-  const districtTownsRR = buildDistrictTowns(rrDomains);
-  for (let i = 0; i < keywordRows.length; i += 50) {
-    const slice = keywordRows.slice(i, i + 50).map((k) => k.id);
-    const [checks, ranked] = await Promise.all([
-      fetchAllRows<{ keyword_id: string; organic_count: number | null; search_location: string | null }>((from, to) =>
-        c.supabase
-          .from("serp_checks")
-          .select("keyword_id, organic_count, search_location")
-          .eq("check_date", today)
-          .is("error", null)
-          .in("keyword_id", slice)
-          .order("keyword_id")
-          .range(from, to),
-      ),
-      fetchAllRows<{ keyword_id: string }>((from, to) =>
-        c.supabase
-          .from("serp_rankings")
-          .select("keyword_id")
-          .eq("check_date", today)
-          .in("keyword_id", slice)
-          .order("id")
-          .range(from, to),
-      ),
-    ]);
-    const has = new Set(ranked.map((r) => r.keyword_id));
-    const doomed = checks
-      .filter((r) => {
-        if (has.has(r.keyword_id)) return false;
-        // This button is a DELIBERATE re-roll: live probes show Google can
-        // serve a full-size SERP that still misses sites another serve
-        // ranks #1, so healthy-looking zeros are re-checkable on an
-        // explicit press. Only fallback-measured and unsplittable keywords
-        // stay final — re-posting those just repeats the same dance.
-        const kwRow = kwRowById.get(r.keyword_id);
-        const loc = kwRow?.location_name ?? "";
-        const final =
-          Boolean(r.search_location && r.search_location !== loc) ||
-          unsplittableOnDistrict(districtTownsRR, kwRow?.keyword ?? "", loc);
-        return !final;
-      })
-      .map((r) => r.keyword_id);
-    if (doomed.length > 0) {
-      await c.supabase
-        .from("serp_checks")
-        .delete()
-        .eq("check_date", today)
-        .in("keyword_id", doomed);
-    }
-  }
-  revalidatePath("/rank-tracker");
-}
-
-/** Deletes TODAY's checks for keywords whose home-town site recorded no
- * ranking, so "Check rankings now" redoes them the same day — e.g. straight
- * after a checkpoint migration, rather than waiting for tomorrow's run.
- * Home matching mirrors the dashboard: the domain(s) sharing the keyword's
- * checkpoint, narrowed to the exact town when the keyword names one. */
-async function recheckHomeMissing(formData: FormData) {
-  "use server";
-  const c = await callerCampaign(formData);
-  if (!c) return;
-  const today = new Date().toISOString().slice(0, 10);
-  const [domains, keywords] = await Promise.all([
-    fetchAllRows<{ domain: string; location: string | null; serp_location: string | null }>((from, to) =>
-      c.supabase
-        .from("tracked_domains")
-        .select("domain, location, serp_location")
-        .eq("campaign_id", c.campaignId)
-        .order("id")
-        .range(from, to),
-    ),
-    fetchAllRows<{ id: string; keyword: string; location_name: string }>((from, to) =>
-      c.supabase
-        .from("tracked_keywords")
-        .select("id, keyword, location_name")
-        .eq("campaign_id", c.campaignId)
-        .order("id")
-        .range(from, to),
-    ),
-  ]);
-  const candidates = domains
-    .map((d) => ({
-      domain: normaliseDomain(d.domain),
-      homeKey: (d.serp_location ?? d.location)?.split(",")[0].trim().toLowerCase() || null,
-      townLower: d.location?.trim().toLowerCase() ?? null,
-    }))
-    .filter((d) => d.homeKey);
-  const districtTownsHM = buildDistrictTowns(domains);
-
-  const doomed: string[] = [];
-  for (let i = 0; i < keywords.length; i += 50) {
-    const slice = keywords.slice(i, i + 50);
-    const ids = slice.map((k) => k.id);
-    const [checks, ranked] = await Promise.all([
-      fetchAllRows<{ keyword_id: string; organic_count: number | null; search_location: string | null }>((from, to) =>
-        c.supabase
-          .from("serp_checks")
-          .select("keyword_id, organic_count, search_location")
-          .eq("check_date", today)
-          .is("error", null)
-          .in("keyword_id", ids)
-          .order("keyword_id")
-          .range(from, to),
-      ),
-      fetchAllRows<{ keyword_id: string; domain: string }>((from, to) =>
-        c.supabase
-          .from("serp_rankings")
-          .select("keyword_id, domain")
-          .eq("check_date", today)
-          .in("keyword_id", ids)
-          .order("id")
-          .range(from, to),
-      ),
-    ]);
-    const checkedToday = new Map(checks.map((r) => [r.keyword_id, r]));
-    const rankedBy = new Map<string, Set<string>>();
-    for (const r of ranked) {
-      const set = rankedBy.get(r.keyword_id) ?? new Set<string>();
-      set.add(r.domain);
-      rankedBy.set(r.keyword_id, set);
-    }
-    for (const k of slice) {
-      const check = checkedToday.get(k.id);
-      if (!check) continue;
-      // Deliberate re-roll: healthy-looking serves can still miss sites
-      // another serve ranks #1, so only fallback-measured and unsplittable
-      // keywords are final here (see recheckMissingRankings).
-      const final =
-        Boolean(check.search_location && check.search_location !== k.location_name) ||
-        unsplittableOnDistrict(districtTownsHM, k.keyword, k.location_name);
-      if (final) continue;
-      const town = k.location_name.split(",")[0].trim().toLowerCase();
-      let atCheckpoint = candidates.filter((d) => d.homeKey === town || d.townLower === town);
-      if (atCheckpoint.length === 0) {
-        const textAll = candidates.filter((d) => d.townLower && k.keyword.includes(d.townLower));
-        const maxLen = Math.max(0, ...textAll.map((d) => d.townLower!.length));
-        atCheckpoint = textAll.filter((d) => d.townLower!.length === maxLen);
-      }
-      let textMatches = atCheckpoint.filter((d) => d.townLower && k.keyword.includes(d.townLower));
-      const tmMax = Math.max(0, ...textMatches.map((d) => d.townLower!.length));
-      textMatches = textMatches.filter((d) => d.townLower!.length === tmMax);
-      const homeSet = (textMatches.length > 0 ? textMatches : atCheckpoint).map((d) => d.domain);
-      if (homeSet.length === 0) continue; // no home site to be missing
-      const rankedSet = rankedBy.get(k.id);
-      if (rankedSet && homeSet.some((d) => rankedSet.has(d))) continue; // home ranks
-      doomed.push(k.id);
-    }
-  }
-  for (let i = 0; i < doomed.length; i += 100) {
-    await c.supabase
-      .from("serp_checks")
-      .delete()
-      .eq("check_date", today)
-      .in("keyword_id", doomed.slice(i, i + 100));
-  }
-  revalidatePath("/rank-tracker");
-}
-
-/** Deletes TODAY's checks that were measured from a DIFFERENT location than
- * the keyword is now pinned to — e.g. straight after a borough re-pin — so
- * "Check rankings now" redoes just those the same day instead of waiting for
- * tomorrow's run. Everything already measured from its pinned location keeps
- * today's check and is not re-charged. The thin-SERP fallback also records a
- * differing search_location, so fallback results are re-checked too: after a
- * re-pin that is the point — one fresh check from the newly pinned vantage. */
-async function recheckRelocated(formData: FormData) {
-  "use server";
-  const c = await callerCampaign(formData);
-  if (!c) return;
-  const today = new Date().toISOString().slice(0, 10);
-  const kwRows = await fetchAllRows<{ id: string; location_name: string }>((from, to) =>
-    c.supabase
-      .from("tracked_keywords")
-      .select("id, location_name")
-      .eq("campaign_id", c.campaignId)
-      .order("id")
-      .range(from, to),
-  );
-  const locById = new Map(kwRows.map((k) => [k.id, k.location_name]));
-  for (let i = 0; i < kwRows.length; i += 50) {
-    const slice = kwRows.slice(i, i + 50).map((k) => k.id);
-    const checks = await fetchAllRows<{ keyword_id: string; search_location: string | null }>(
-      (from, to) =>
-        c.supabase
-          .from("serp_checks")
-          .select("keyword_id, search_location")
-          .eq("check_date", today)
-          .is("error", null)
-          .in("keyword_id", slice)
-          .order("keyword_id")
-          .range(from, to),
-    );
-    const doomed = checks
-      .filter((r) => r.search_location && r.search_location !== locById.get(r.keyword_id))
-      .map((r) => r.keyword_id);
-    if (doomed.length > 0) {
-      await c.supabase
-        .from("serp_checks")
-        .delete()
-        .eq("check_date", today)
-        .in("keyword_id", doomed);
-    }
-  }
-  revalidatePath("/rank-tracker");
-}
-
-/** Second-source verification: for keywords whose home site recorded no
- * ranking TODAY, fetches the top 20 from Serper.dev — an independent fetch
- * path from the primary checks — and stores what it saw as a serper-tagged
- * attempt row. False ABSENCE is the primary tracker's only real failure
- * mode (a found position cannot be hallucinated), so verifying just the
- * negatives covers the possible errors, at ~2 Serper credits each. Up to
- * 100 keywords per press (Worker subrequest budget) — press again for the
- * rest. Never changes the primary check; the dashboard shows both reads. */
-async function verifySecondSource(formData: FormData) {
-  "use server";
-  const c = await callerCampaign(formData);
-  if (!c) return;
-  const today = new Date().toISOString().slice(0, 10);
-  const [domains, keywords] = await Promise.all([
-    fetchAllRows<{ domain: string; location: string | null; serp_location: string | null }>(
-      (from, to) =>
-        c.supabase
-          .from("tracked_domains")
-          .select("domain, location, serp_location")
-          .eq("campaign_id", c.campaignId)
-          .order("id")
-          .range(from, to),
-    ),
-    fetchAllRows<{ id: string; keyword: string; location_name: string }>((from, to) =>
-      c.supabase
-        .from("tracked_keywords")
-        .select("id, keyword, location_name")
-        .eq("campaign_id", c.campaignId)
-        .order("id")
-        .range(from, to),
-    ),
-  ]);
-  const candidates = domains
-    .map((d) => ({
-      domain: normaliseDomain(d.domain),
-      homeKey: (d.serp_location ?? d.location)?.split(",")[0].trim().toLowerCase() || null,
-      townLower: d.location?.trim().toLowerCase() ?? null,
-    }))
-    .filter((d) => d.homeKey);
-  const watchedSet = new Set(domains.map((d) => normaliseDomain(d.domain)));
-  const already = new Set(
-    (
-      await fetchAllRows<{ keyword_id: string }>((from, to) =>
-        c.supabase
-          .from("serp_check_attempts")
-          .select("keyword_id")
-          .eq("organisation_id", c.orgId)
-          .eq("check_date", today)
-          .like("task_id", "serper:%")
-          .order("id")
-          .range(from, to),
-      )
-    ).map((r) => r.keyword_id),
-  );
-  let verified = 0;
-  const CAP = 100;
-  outer: for (let i = 0; i < keywords.length; i += 50) {
-    const slice = keywords.slice(i, i + 50);
-    const ids = slice.map((k) => k.id);
-    const [checks, ranked] = await Promise.all([
-      fetchAllRows<{ keyword_id: string; search_location: string | null }>((from, to) =>
-        c.supabase
-          .from("serp_checks")
-          .select("keyword_id, search_location")
-          .eq("check_date", today)
-          .is("error", null)
-          .in("keyword_id", ids)
-          .order("keyword_id")
-          .range(from, to),
-      ),
-      fetchAllRows<{ keyword_id: string; domain: string }>((from, to) =>
-        c.supabase
-          .from("serp_rankings")
-          .select("keyword_id, domain")
-          .eq("check_date", today)
-          .in("keyword_id", ids)
-          .order("id")
-          .range(from, to),
-      ),
-    ]);
-    const checkedToday = new Map(checks.map((r) => [r.keyword_id, r.search_location]));
-    const rankedBy = new Map<string, Set<string>>();
-    for (const r of ranked) {
-      const set = rankedBy.get(r.keyword_id) ?? new Set<string>();
-      set.add(r.domain);
-      rankedBy.set(r.keyword_id, set);
-    }
-    for (const k of slice) {
-      if (already.has(k.id) || !checkedToday.has(k.id)) continue;
-      const town = k.location_name.split(",")[0].trim().toLowerCase();
-      let atCheckpoint = candidates.filter((d) => d.homeKey === town || d.townLower === town);
-      if (atCheckpoint.length === 0) {
-        const textAll = candidates.filter((d) => d.townLower && k.keyword.includes(d.townLower));
-        const maxLen = Math.max(0, ...textAll.map((d) => d.townLower!.length));
-        atCheckpoint = textAll.filter((d) => d.townLower!.length === maxLen);
-      }
-      let textMatches = atCheckpoint.filter((d) => d.townLower && k.keyword.includes(d.townLower));
-      const tmMax = Math.max(0, ...textMatches.map((d) => d.townLower!.length));
-      textMatches = textMatches.filter((d) => d.townLower!.length === tmMax);
-      const homeSet = (textMatches.length > 0 ? textMatches : atCheckpoint).map((d) => d.domain);
-      if (homeSet.length === 0) continue;
-      const rankedSet = rankedBy.get(k.id);
-      if (rankedSet && homeSet.some((d) => rankedSet.has(d))) continue; // home ranks
-      const searchLocation = checkedToday.get(k.id) || k.location_name;
-      const results = await serperTop20(k.keyword, searchLocation);
-      if (results === null) break outer; // no key, or the provider is down
-      const found = results.filter((r) => watchedSet.has(r.domain));
-      await c.supabase.from("serp_check_attempts").upsert(
-        [
-          {
-            organisation_id: c.orgId,
-            keyword_id: k.id,
-            posted_location: searchLocation,
-            device: "mobile",
-            organic_count: results.length,
-            rankings_count: found.length,
-            rankings: found.map((r) => ({ d: r.domain, p: r.position })),
-            task_id: `serper:${k.id}:${today}`,
-          },
-        ],
-        { onConflict: "task_id", ignoreDuplicates: true },
-      );
-      verified++;
-      if (verified >= CAP) break outer;
-    }
-  }
-  revalidatePath("/rank-tracker");
-  redirect(`/rank-tracker?campaign=${c.campaignId}&verified=${verified}`);
-}
-
-/** Fetches (and caches for 30 days) Google Ads UK search volumes for every
- * keyword in this campaign that has none yet. Chunked so request URLs stay
- * sane; only missing/stale keywords are paid for. */
-async function fetchVolumesAction(formData: FormData) {
-  "use server";
-  const c = await callerCampaign(formData);
-  if (!c) return;
-  const rows = await fetchAllRows<{ keyword: string }>((from, to) =>
-    c.supabase
-      .from("tracked_keywords")
-      .select("keyword")
-      .eq("campaign_id", c.campaignId)
-      .order("id")
-      .range(from, to),
-  );
-  const unique = [...new Set(rows.map((r) => r.keyword.toLowerCase().trim()).filter(Boolean))];
-  for (let i = 0; i < unique.length; i += 150) {
-    await getVolumes(c.supabase, c.orgId, unique.slice(i, i + 150));
-  }
-  revalidatePath("/rank-tracker");
-}
-
 async function deleteDomain(formData: FormData) {
   "use server";
   const c = await caller();
@@ -1198,6 +764,7 @@ export default async function RankTrackerPage({
   const params = await searchParams;
   const q = typeof params.q === "string" ? params.q.trim().toLowerCase() : "";
   const view = typeof params.view === "string" ? params.view : "all";
+  const rankView = rankViews.find((entry) => entry.view === view);
   const sort = typeof params.sort === "string" ? params.sort : "az";
   const limit = Math.min(Math.max(Number(params.limit) || DISPLAY_STEP, DISPLAY_STEP), 1000);
   const openId = typeof params.open === "string" ? params.open : "";
@@ -1287,7 +854,7 @@ export default async function RankTrackerPage({
   const keywordIds = new Set(keywords.map((k) => k.id));
 
   // Cached Google Ads UK volumes for display — reads the cache only, never
-  // pays; the "Fetch search volumes" button fills gaps on demand.
+  // pays for a lookup here.
   const volumeByKeyword = new Map<string, number | null>();
   {
     const texts = [...new Set(keywords.map((k) => k.keyword))];
@@ -1485,13 +1052,7 @@ export default async function RankTrackerPage({
     : [];
   const rankingsByKeyword = new Map<string, { domain: string; position: number; url: string }[]>();
   const prevPosition = new Map<string, number>(); // "keywordId|domain" -> previous position
-  // Keywords with at least one ranking row TODAY, for any org domain. A
-  // successful check today with no rankings at all is the signature of a
-  // collection pass whose rankings write failed — surfaced as a repair
-  // button below.
-  const rankedAnyToday = new Set<string>();
   for (const r of rankings) {
-    if (r.check_date === todayStr) rankedAnyToday.add(r.keyword_id);
     // Rankings are recorded for every domain the organisation watches, so a
     // sister campaign's domains show up here — this campaign only cares
     // about its own.
@@ -1530,12 +1091,6 @@ export default async function RankTrackerPage({
         : (w.domain.toLowerCase().match(/^([a-z]{1,2}\d{1,2})(?=[a-z])/)?.[1] ?? null);
     if (pc) brandSet.add(`${pc} locksmith ${town}`);
   }
-
-  // Districts shared by several towns in this campaign have no safe
-  // town-level fallback (their keywords cannot be split between towns), so
-  // a thin result from one is as good as measurement gets — final, not
-  // re-checkable.
-  const districtTowns = buildDistrictTowns(watchDomains);
 
   const townOf = (locationName: string) => locationName.split(",")[0].trim().toLowerCase();
   const summarised = keywords.map((k) => {
@@ -1587,13 +1142,24 @@ export default async function RankTrackerPage({
     : summarised;
 
   const checkedRows = qFiltered.filter((s) => s.check && !s.check.error);
+  const todayRows = checkedRows.filter((s) => s.check?.date === todayStr);
   const withHome = checkedRows.filter((s) => s.hasHome);
-  const homeTop10 = withHome.filter((s) => s.home && s.home.position <= 10).length;
-  const homeMissing = withHome.filter((s) => !s.home).length;
+  const homeCheckedToday = withHome.filter((s) => s.check?.date === todayStr);
+  const homeRankTiles = [3, 10].map((cutoff) => {
+    const ranksWithin = (s: (typeof withHome)[number]) => homeRanksWithin(s, cutoff);
+    return {
+      cutoff,
+      latest: withHome.filter(ranksWithin).length,
+      today: homeCheckedToday.filter(ranksWithin).length,
+    };
+  });
+  const homeMissing = withHome.filter((s) => homeAbsenceView(s) === "missing").length;
+  const incomplete = withHome.filter((s) => homeAbsenceView(s) === "incomplete").length;
   const overlapRows = checkedRows.filter((s) => s.overlap.length > 0).length;
 
   const visible = qFiltered.filter((s) => {
-    if (view === "missing") return s.hasHome && s.check && !s.check.error && !s.home;
+    if (rankView) return homeRanksWithin(s, rankView.cutoff);
+    if (view === "missing" || view === "incomplete") return homeAbsenceView(s) === view;
     if (view === "overlap") return s.overlap.length > 0;
     if (view === "failed") return Boolean(s.check?.error);
     if (view === "branded") return s.branded;
@@ -1640,6 +1206,8 @@ export default async function RankTrackerPage({
   };
   const viewLink = (v: string, label: string, count?: number) => (
     <Link
+      key={v}
+      aria-current={view === v ? "page" : undefined}
       href={linkParams({ view: v === "all" ? "" : v })}
       className={`rounded-md px-2 py-1 ${view === v ? "bg-page font-medium text-series-1" : "text-ink-2 hover:text-ink"}`}
     >
@@ -1680,7 +1248,7 @@ export default async function RankTrackerPage({
               Export CSV{q || view !== "all" ? " (filtered)" : ""}
             </a>
           )}
-          <RankCheckButton keywordCount={keywords.length} campaignId={campaignId} />
+          <RankCheckButton key={campaignId} keywordCount={keywords.length} campaignId={campaignId} inFlight={inFlight} />
         </span>
       </PageHeader>
 
@@ -1750,8 +1318,8 @@ export default async function RankTrackerPage({
             at DataForSEO.
           </span>{" "}
           <span className="text-ink-2">
-            Results land here as they finish (refresh the page to see the latest) — collection
-            continues automatically every few minutes even if you leave or close the tab.
+            This page refreshes while checks are queued. Each keyword shows its latest check,
+            including its previous result until a new check arrives.
           </span>
         </Card>
       )}
@@ -1815,19 +1383,22 @@ export default async function RankTrackerPage({
       })()}
 
       {keywords.length > 0 && (
-        <div className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-5">
           <StatTile
             label={q ? `Keywords matching “${q}”` : "Keywords tracked"}
             value={String(qFiltered.length)}
-            detail={q ? `${checkedRows.length} checked · of ${keywords.length} total` : `${checkedRows.length} checked`}
+            detail={`${todayRows.length} checked today (UTC) · ${checkedRows.length - todayRows.length} showing earlier checks`}
           />
-          <StatTile
-            label="Home site in top 10"
-            value={withHome.length ? `${homeTop10} / ${withHome.length}` : "—"}
-            detail="town's own site ranking"
-          />
-          <StatTile label="Home site not ranking" value={String(homeMissing)} detail="absent from returned organic results" />
-          <StatTile label="Keywords with overlap" value={String(overlapRows)} detail="other campaign sites in the SERP" />
+          {homeRankTiles.map(({ cutoff, latest, today }) => (
+            <StatTile
+              key={cutoff}
+              label={`Home site in top ${cutoff}`}
+              value={withHome.length ? `${latest} / ${withHome.length}` : "—"}
+              detail={`Latest checks · Today (UTC): ${today} of ${homeCheckedToday.length}`}
+            />
+          ))}
+          <StatTile label="Home site outside top 100" value={String(homeMissing)} detail={`${homeCheckedToday.filter((s) => homeAbsenceView(s) === "missing").length} missing in today’s checks`} />
+          <StatTile label="Keywords with overlap" value={String(overlapRows)} detail={`${todayRows.filter((s) => s.overlap.length > 0).length} with overlap in today’s checks`} />
         </div>
       )}
 
@@ -1839,144 +1410,15 @@ export default async function RankTrackerPage({
       ) : (
         <>
           <div className="mb-3 flex flex-wrap items-center gap-2 text-sm">
-            {viewLink("all", "All", summarised.length)}
-            {viewLink("missing", "Home site missing", homeMissing)}
+            {viewLink("all", "All", qFiltered.length)}
+            {rankViews.map(({ view: id, label, cutoff }) =>
+              viewLink(id, `Home ${label}`, qFiltered.filter((s) => homeRanksWithin(s, cutoff)).length),
+            )}
+            {viewLink("missing", "Outside top 100", homeMissing)}
+            {viewLink("incomplete", "Top 100 unconfirmed", incomplete)}
             {viewLink("overlap", "Overlap", overlapRows)}
             {brandSet.size > 0 && viewLink("branded", "Branded", qFiltered.filter((s) => s.branded).length)}
             {viewLink("failed", "Failed checks", summarised.filter((s) => s.check?.error).length)}
-            {(() => {
-              const failedToday = checks.filter((r) => r.error && r.check_date === todayStr).length;
-              return failedToday > 0 ? (
-                <form action={retryFailedChecks}>
-                  <input type="hidden" name="campaign" value={campaignId} />
-                  <PendingButton
-                    pendingLabel="Unlocking…"
-                    className="rounded-md border border-edge px-2 py-1 text-sm font-medium text-series-1 hover:bg-page"
-                  >
-                    Retry {failedToday} failed (then press Check rankings now)
-                  </PendingButton>
-                </form>
-              ) : null;
-            })()}
-            {(() => {
-              if (watchedTotal === 0) return null;
-              // Deliberate re-roll: Google can serve a full-size SERP that
-              // still misses sites another serve ranks #1 (proven by live
-              // probes), so a zero is only FINAL when the fallback already
-              // measured it from elsewhere, or the keyword is unsplittable.
-              // Convergence is the pressing finger: genuine zeros come back
-              // as zeros and the number stabilises.
-              const finalToday = (s: (typeof summarised)[number]) =>
-                Boolean(s.check!.searchLocation && s.check!.searchLocation !== s.k.location_name) ||
-                unsplittableOnDistrict(districtTowns, s.k.keyword, s.k.location_name);
-              const homeMissingToday = summarised.filter(
-                (s) =>
-                  s.hasHome &&
-                  s.check &&
-                  !s.check.error &&
-                  s.check.date === todayStr &&
-                  !s.home &&
-                  !finalToday(s),
-              ).length;
-              return homeMissingToday > 0 ? (
-                <form action={recheckHomeMissing}>
-                  <input type="hidden" name="campaign" value={campaignId} />
-                  <PendingButton
-                    pendingLabel="Unlocking…"
-                    className="rounded-md border border-edge px-2 py-1 text-sm font-medium text-series-1 hover:bg-page"
-                  >
-                    Re-check {homeMissingToday} home-missing today (then press Check rankings now)
-                  </PendingButton>
-                </form>
-              ) : null;
-            })()}
-            {(() => {
-              if (watchedTotal === 0) return null;
-              const missing = keywords.filter((k) => {
-                const check = latestCheck.get(k.id);
-                if (!check || check.error || check.date !== todayStr || rankedAnyToday.has(k.id)) return false;
-                // Deliberate re-roll — only fallback-measured and
-                // unsplittable keywords are final (mirrors the action).
-                const final =
-                  Boolean(check.searchLocation && check.searchLocation !== k.location_name) ||
-                  unsplittableOnDistrict(districtTowns, k.keyword, k.location_name);
-                return !final;
-              }).length;
-              return missing > 0 ? (
-                <form action={recheckMissingRankings}>
-                  <input type="hidden" name="campaign" value={campaignId} />
-                  <PendingButton
-                    pendingLabel="Unlocking…"
-                    className="rounded-md border border-edge px-2 py-1 text-sm font-medium text-series-1 hover:bg-page"
-                  >
-                    Re-check {missing} with no rankings recorded (then press Check rankings now)
-                  </PendingButton>
-                </form>
-              ) : null;
-            })()}
-            {(() => {
-              const relocated = keywords.filter((k) => {
-                const check = latestCheck.get(k.id);
-                return (
-                  check &&
-                  !check.error &&
-                  check.date === todayStr &&
-                  check.searchLocation &&
-                  check.searchLocation !== k.location_name
-                );
-              }).length;
-              return relocated > 0 ? (
-                <form action={recheckRelocated}>
-                  <input type="hidden" name="campaign" value={campaignId} />
-                  <PendingButton
-                    pendingLabel="Unlocking…"
-                    className="rounded-md border border-edge px-2 py-1 text-sm font-medium text-series-1 hover:bg-page"
-                  >
-                    Re-check {relocated} measured from an old location (then press Check rankings
-                    now)
-                  </PendingButton>
-                </form>
-              ) : null;
-            })()}
-            {(() => {
-              const unverified = summarised.filter(
-                (s) =>
-                  s.hasHome &&
-                  s.check &&
-                  !s.check.error &&
-                  s.check.date === todayStr &&
-                  !s.home &&
-                  !verifiedBy.has(s.k.id),
-              ).length;
-              return unverified > 0 ? (
-                <form action={verifySecondSource}>
-                  <input type="hidden" name="campaign" value={campaignId} />
-                  <PendingButton
-                    pendingLabel="Verifying via 2nd source…"
-                    className="rounded-md border border-edge px-2 py-1 text-sm font-medium text-series-1 hover:bg-page"
-                  >
-                    Verify {Math.min(unverified, 100)} home-missing via 2nd source
-                    {unverified > 100 ? ` (${unverified} total — press again for the rest)` : ""}
-                  </PendingButton>
-                </form>
-              ) : null;
-            })()}
-            {(() => {
-              const missingVol = new Set(
-                keywords.filter((k) => !volumeByKeyword.has(k.keyword)).map((k) => k.keyword),
-              ).size;
-              return missingVol > 0 ? (
-                <form action={fetchVolumesAction}>
-                  <input type="hidden" name="campaign" value={campaignId} />
-                  <PendingButton
-                    pendingLabel="Fetching volumes…"
-                    className="rounded-md border border-edge px-2 py-1 text-sm font-medium text-series-1 hover:bg-page"
-                  >
-                    Fetch search volumes ({missingVol} keywords, pennies)
-                  </PendingButton>
-                </form>
-              ) : null;
-            })()}
             <span className="ml-auto flex items-center gap-2">
               <form method="GET" className="flex items-center gap-2">
                 <input type="hidden" name="campaign" value={campaignId} />
@@ -2012,7 +1454,31 @@ export default async function RankTrackerPage({
           </div>
 
           <div className="space-y-3">
-            {visible.slice(0, limit).map(({ k, check, ranked, hasHome, homeSet, home, overlap }, cardIndex) => {
+            {rankView ? (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-sm">
+                  <caption className="pb-2 text-left font-medium">
+                    {rankView.label} · {visible.length} matching keywords
+                  </caption>
+                  <thead>
+                    <tr>{["Home rank", "Keyword", "Searched from", "Home site", "Checked"].map((title) => (
+                      <th key={title} scope="col" className="border-b border-edge px-3 py-2">{title}</th>
+                    ))}</tr>
+                  </thead>
+                  <tbody>
+                    {visible.map(({ k, home, check }) => (
+                      <tr key={k.id} className="border-b border-edge">
+                        <td className="px-3 py-2 tnum">#{home!.position}</td>
+                        <td className="px-3 py-2">{k.keyword}</td>
+                        <td className="px-3 py-2">{check!.searchLocation || k.location_name}</td>
+                        <td className="px-3 py-2">{home!.domain}</td>
+                        <td className="px-3 py-2 tnum">{check!.date}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : visible.slice(0, limit).map(({ k, check, ranked, hasHome, homeSet, home, overlap }, cardIndex) => {
               const rankedDomains = new Set(ranked.map((r) => r.domain));
               const notRankingCount = watchedTotal - rankedDomains.size;
               const isOpen = openId === k.id;
@@ -2053,7 +1519,11 @@ export default async function RankTrackerPage({
                               (home ? (
                                 <Badge tone={positionTone(home.position)}>home #{home.position}</Badge>
                               ) : (
-                                <Badge tone="warning">home site not ranking</Badge>
+                                <Badge tone="warning">
+                                  {absenceStatus(check.organicCount) === "not_ranking" ? "home outside top 100"
+                                    : check.organicCount === null ? "home not found · depth unknown"
+                                    : `home not found in ${check.organicCount} organic results`}
+                                </Badge>
                               ))}
                             {hasHome &&
                               !home &&
@@ -2077,7 +1547,7 @@ export default async function RankTrackerPage({
                             {check.searchLocation && check.searchLocation !== k.location_name && (
                               <span
                                 className="text-muted"
-                                title={`District SERP was too thin — this check was fetched from ${check.searchLocation}`}
+                                title={`Search location for this check: ${check.searchLocation}`}
                               >
                                 via {check.searchLocation.split(",")[0]}
                               </span>
@@ -2205,14 +1675,14 @@ export default async function RankTrackerPage({
                         })}#kw-${k.id}`}
                         className="mt-2.5 block text-xs text-muted hover:text-ink"
                       >
-                        Top of the SERP · {notRankingCount} watched domains not ranking →
+                        Top of the SERP · {notRankingCount} watched domains absent from these results →
                       </Link>
                     ))}
                 </Card>
                 </div>
               );
             })}
-            {visible.length > limit && (
+            {!rankView && visible.length > limit && (
               <p className="text-xs text-muted">
                 Showing {limit} of {visible.length} —{" "}
                 <Link
@@ -2303,13 +1773,11 @@ export default async function RankTrackerPage({
               pendingLabel="Migrating checkpoints…"
               className="rounded-md border border-edge px-2 py-1 text-sm font-medium text-series-1 hover:bg-page"
             >
-              Switch checkpoints to town level (recommended)
+              Switch checkpoints to town level
             </PendingButton>
             <p className="mt-1 text-xs text-muted">
-              Postcode-district geo-targets often draw a degraded, directory-only SERP that no real
-              user sees. This moves every district checkpoint (and its keywords) to the town&rsquo;s
-              own geo-target where one resolves; districts without one keep their checkpoint and
-              rely on the thin-SERP fallback instead. Safe to press again any time.
+              This moves every district checkpoint (and its keywords) to the town&rsquo;s
+              own geo-target where one resolves; districts without one keep their checkpoint.
             </p>
           </form>
           <form action={pinToBoroughs} className="mt-3">
@@ -2318,15 +1786,11 @@ export default async function RankTrackerPage({
               pendingLabel="Pinning to boroughs…"
               className="rounded-md border border-edge px-2 py-1 text-sm font-medium text-series-1 hover:bg-page"
             >
-              Pin every keyword to its borough (most consistent)
+              Pin every keyword to its borough
             </PendingButton>
             <p className="mt-1 text-xs text-muted">
-              Boroughs are big, high-confidence geo-targets Google always serves a full SERP for,
-              and one fixed vantage per area means run-to-run movement is rank movement, not
-              vantage movement. Ambiguous towns that two boroughs share keep their current
-              location. Checks are also posted as <span className="font-medium">mobile</span>{" "}
-              searches from now on — the view most real local searchers get. Safe to press again
-              any time.
+              This changes the search location to the town’s borough where it can be resolved.
+              Ambiguous towns keep their current location.
             </p>
           </form>
           {watchDomains.some((w) => w.location_valid === false) && (

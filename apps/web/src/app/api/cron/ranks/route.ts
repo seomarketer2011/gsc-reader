@@ -4,12 +4,8 @@ import { getServiceClient } from "@/lib/supabase/server";
 
 export const maxDuration = 300;
 
-// Rank-tracker collection tick (every 5 minutes, all day). It COLLECTS
-// finished DataForSEO tasks and nothing else — it never starts a check, so
-// it can never spend money on its own. Rank checks are started by hand from
-// the campaign's "Check rankings now" button; this tick is what lets you
-// close the tab straight afterwards and still get every result. When no
-// organisation has tasks in flight it does nothing.
+// Collect existing campaign runs and retry temporary provider failures at the
+// originally requested location. New campaign runs start from the dashboard.
 const PAGE = 1000;
 
 export async function POST(request: NextRequest) {
