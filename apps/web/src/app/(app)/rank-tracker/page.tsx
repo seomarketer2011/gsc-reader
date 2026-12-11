@@ -1070,10 +1070,10 @@ async function verifySecondSource(formData: FormData) {
     const slice = keywords.slice(i, i + 50);
     const ids = slice.map((k) => k.id);
     const [checks, ranked] = await Promise.all([
-      fetchAllRows<{ keyword_id: string }>((from, to) =>
+      fetchAllRows<{ keyword_id: string; search_location: string | null }>((from, to) =>
         c.supabase
           .from("serp_checks")
-          .select("keyword_id")
+          .select("keyword_id, search_location")
           .eq("check_date", today)
           .is("error", null)
           .in("keyword_id", ids)
@@ -1090,7 +1090,7 @@ async function verifySecondSource(formData: FormData) {
           .range(from, to),
       ),
     ]);
-    const checkedToday = new Set(checks.map((r) => r.keyword_id));
+    const checkedToday = new Map(checks.map((r) => [r.keyword_id, r.search_location]));
     const rankedBy = new Map<string, Set<string>>();
     for (const r of ranked) {
       const set = rankedBy.get(r.keyword_id) ?? new Set<string>();
@@ -1113,7 +1113,8 @@ async function verifySecondSource(formData: FormData) {
       if (homeSet.length === 0) continue;
       const rankedSet = rankedBy.get(k.id);
       if (rankedSet && homeSet.some((d) => rankedSet.has(d))) continue; // home ranks
-      const results = await serperTop20(k.keyword, k.location_name);
+      const searchLocation = checkedToday.get(k.id) || k.location_name;
+      const results = await serperTop20(k.keyword, searchLocation);
       if (results === null) break outer; // no key, or the provider is down
       const found = results.filter((r) => watchedSet.has(r.domain));
       await c.supabase.from("serp_check_attempts").upsert(
@@ -1121,7 +1122,7 @@ async function verifySecondSource(formData: FormData) {
           {
             organisation_id: c.orgId,
             keyword_id: k.id,
-            posted_location: k.location_name,
+            posted_location: searchLocation,
             device: "mobile",
             organic_count: results.length,
             rankings_count: found.length,
@@ -1825,7 +1826,7 @@ export default async function RankTrackerPage({
             value={withHome.length ? `${homeTop10} / ${withHome.length}` : "—"}
             detail="town's own site ranking"
           />
-          <StatTile label="Home site not ranking" value={String(homeMissing)} detail="not in the top 100" />
+          <StatTile label="Home site not ranking" value={String(homeMissing)} detail="absent from returned organic results" />
           <StatTile label="Keywords with overlap" value={String(overlapRows)} detail="other campaign sites in the SERP" />
         </div>
       )}
@@ -2064,7 +2065,7 @@ export default async function RankTrackerPage({
                                 return hit ? (
                                   <Badge tone="good">2nd source: home #{hit.p}</Badge>
                                 ) : (
-                                  <span className="text-muted">2nd source: absent in top 20 too</span>
+                                  <span className="text-muted">2nd source: absent from returned results</span>
                                 );
                               })()}
                             <span className="tnum">
@@ -2179,7 +2180,7 @@ export default async function RankTrackerPage({
                         )}
                         <div className="mt-2">
                           <div className="mb-1 font-medium text-ink">
-                            Not in the top 100 ({notRankingCount}):
+                            Absent from the returned organic results ({notRankingCount}):
                           </div>
                           <div className="grid gap-x-4 gap-y-0.5 sm:grid-cols-2 lg:grid-cols-4">
                             {[...watched.keys()]
@@ -2406,8 +2407,8 @@ export default async function RankTrackerPage({
             </div>
             <p className="text-xs text-muted">
               Every pattern is generated for every town in this campaign and checked FROM that town
-              — “near me” style patterns too. 5 patterns × 292 towns = 1,460 keywords (~$3 per full
-              run); 5 patterns × 1 town = 5 keywords (a penny or two). Existing keywords are never
+              — “near me” style patterns too. 5 patterns × 292 towns = 1,460 keywords; 5 patterns × 1 town = 5 keywords.
+              DataForSEO charges one extra SERP page per check for poisoned-result verification. Existing keywords are never
               duplicated. “{"{postcode}"} locksmith {"{location}"}” builds each site&rsquo;s brand
               name (“cr8 locksmith purley”) — those show under the <b>Branded</b> view above.
             </p>

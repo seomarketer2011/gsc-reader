@@ -1,5 +1,5 @@
 // Organic rank checking via DataForSEO Google SERPs (server only; costs
-// real money — roughly $2 per 1,000 keyword checks). One SERP fetch per
+// real money, including one verification page per task). One SERP fetch per
 // keyword+location covers EVERY watched domain at once: the top-100 result
 // list is matched against all of them, so cost scales with keywords, not
 // with the number of sites.
@@ -333,6 +333,38 @@ interface SerpItem {
   title?: string;
 }
 
+// DataForSEO compares the first page against Google Web and restores
+// affected organic results before returning the SERP.
+function organicTask(keyword: string, locationName: string) {
+  return {
+    keyword,
+    location_name: locationName,
+    language_name: "English",
+    depth: 100,
+    device: "mobile",
+    os: "android",
+    resolve_poisoned_results: true,
+  };
+}
+
+function organicItems(result: unknown): SerpItem[] {
+  const items: unknown = Array.isArray(result) ? result[0]?.items : null;
+  if (!Array.isArray(items) || !items.length) {
+    throw new Error("DataForSEO returned no SERP items");
+  }
+  const organic: SerpItem[] = [];
+  for (const item of items) {
+    if (typeof item?.type !== "string") throw new Error("Invalid DataForSEO result type");
+    if (item.type !== "organic") continue;
+    if (typeof item.domain !== "string" || !item.domain.trim() ||
+        !Number.isInteger(item.rank_group) || item.rank_group < 1) {
+      throw new Error("Invalid DataForSEO organic result");
+    }
+    if (item.rank_group <= 100) organic.push(item);
+  }
+  return organic.sort((a, b) => a.rank_group - b.rank_group);
+}
+
 /** Transient DataForSEO hiccups (40100-range "internal SE error", 50000+
  * internal errors, HTTP 5xx, network drops) are retried with backoff —
  * they usually succeed on the next attempt and failed tasks aren't charged.
@@ -349,11 +381,7 @@ async function fetchSerp(keyword: string, locationName: string): Promise<SerpIte
       res = await fetch("https://api.dataforseo.com/v3/serp/google/organic/live/regular", {
         method: "POST",
         headers: { Authorization: `Basic ${auth}`, "Content-Type": "application/json" },
-        body: JSON.stringify([
-          // Mobile, like the overwhelming majority of real local-service
-          // searches (our own GSC data shows mobile positions ~2x better).
-          { keyword, location_name: locationName, language_name: "English", depth: 100, device: "mobile", os: "android" },
-        ]),
+        body: JSON.stringify([organicTask(keyword, locationName)]),
       });
     } catch (e) {
       lastTransient = e instanceof Error ? e : new Error("network error");
@@ -378,7 +406,7 @@ async function fetchSerp(keyword: string, locationName: string): Promise<SerpIte
       }
       throw error;
     }
-    return (task.result?.[0]?.items ?? []) as SerpItem[];
+    return organicItems(task.result);
   }
   throw lastTransient ?? new Error("SERP fetch failed");
 }
@@ -405,10 +433,9 @@ async function storeSerpResult(
   orgId: string,
   keywordId: string,
   locationName: string,
-  items: SerpItem[],
+  organic: SerpItem[],
   watched: WatchedDomain[],
 ): Promise<number> {
-  const organic = items.filter((i) => i.type === "organic" && i.domain);
   const topResults: TopResult[] = organic.slice(0, 10).map((i) => ({
     position: i.rank_group,
     domain: normaliseDomain(i.domain!),
@@ -518,16 +545,9 @@ export async function postSerpTasks(
           headers: { Authorization: `Basic ${dfsAuth()}`, "Content-Type": "application/json" },
           body: JSON.stringify(
             batch.map((k) => ({
-              keyword: k.keyword,
-              location_name: k.location_name,
-              language_name: "English",
-              depth: 100,
+              ...organicTask(k.keyword, k.location_name),
               priority: 1,
               tag: k.id,
-              // Mobile, like the overwhelming majority of real local-service
-              // searches — desktop checks measure the minority view.
-              device: "mobile",
-              os: "android",
             })),
           ),
         });
@@ -653,9 +673,16 @@ export async function collectSerpResults(
         const task = data.tasks?.[0];
         const code = Number(task?.status_code ?? 0);
         if (code === 20000) {
+          let items: SerpItem[];
+          try {
+            items = organicItems(task.result);
+          } catch (error) {
+            failures.push({ row, message: error instanceof Error ? error.message : "Invalid SERP" });
+            return;
+          }
           successes.push({
             row,
-            items: (task.result?.[0]?.items ?? []) as SerpItem[],
+            items,
             // Where this SERP was fetched from — differs from the keyword's
             // stored location when this task was a thin-SERP fallback.
             postedLocation: typeof task.data?.location_name === "string" ? task.data.location_name : "",
@@ -691,8 +718,6 @@ export async function collectSerpResults(
   // never itself re-posted (its posted location differs from the stored
   // one), so a keyword costs at most one extra check per day.
   const fallbackKeywords = new Set<string>();
-  const organicCount = (items: SerpItem[]) =>
-    items.filter((i) => i.type === "organic" && i.domain).length;
   // Keyword rows for everything collected — the thin-SERP fallback needs
   // them, and so does persisting a healthy fallback location below.
   const kwById = new Map<string, TrackedKeyword>();
@@ -708,7 +733,7 @@ export async function collectSerpResults(
   } catch (e) {
     console.error("serp collect: keyword rows load failed:", e instanceof Error ? e.message : e);
   }
-  const thinPrimary = uniqueSuccesses.filter((s) => organicCount(s.items) < THIN_SERP_THRESHOLD);
+  const thinPrimary = uniqueSuccesses.filter((s) => s.items.length < THIN_SERP_THRESHOLD);
   if (thinPrimary.length > 0 && kwById.size > 0) {
     try {
       // District -> every campaign town that shares it. A keyword on a
@@ -768,8 +793,7 @@ export async function collectSerpResults(
   const today = new Date().toISOString().slice(0, 10);
   const checkRows: Record<string, unknown>[] = [];
   const rankingRows: Record<string, unknown>[] = [];
-  for (const { row, items, postedLocation } of uniqueSuccesses) {
-    const organic = items.filter((i) => i.type === "organic" && i.domain);
+  for (const { row, items: organic, postedLocation } of uniqueSuccesses) {
     checkRows.push({
       organisation_id: orgId,
       keyword_id: row.keyword_id,
@@ -838,7 +862,7 @@ export async function collectSerpResults(
       keyword_id: s.row.keyword_id,
       posted_location: s.postedLocation || null,
       device: "mobile",
-      organic_count: organicCount(s.items),
+      organic_count: s.items.length,
       rankings_count: rankedByKw.get(s.row.keyword_id)?.length ?? 0,
       rankings: rankedByKw.get(s.row.keyword_id) ?? [],
       task_id: s.row.task_id,
@@ -923,7 +947,7 @@ export async function collectSerpResults(
     const kw = kwById.get(s.row.keyword_id);
     if (!kw || !s.postedLocation || s.postedLocation === kw.location_name) continue;
     if (!isDistrictLocation(kw.location_name) || isDistrictLocation(s.postedLocation)) continue;
-    if (organicCount(s.items) < THIN_SERP_THRESHOLD) continue;
+    if (s.items.length < THIN_SERP_THRESHOLD) continue;
     const { error } = await service
       .from("tracked_keywords")
       .update({ location_name: s.postedLocation, location_valid: true })
@@ -1025,20 +1049,21 @@ export async function serperTop20(
           device: "mobile",
         }),
       });
-      if (!res.ok) return page === 1 ? null : out;
+      if (!res.ok) return null;
       const data = (await res.json()) as { organic?: { position?: number; link?: string }[] };
-      for (const o of data.organic ?? []) {
-        if (!o.link) continue;
+      if (!Array.isArray(data.organic)) return null;
+      for (const o of data.organic) {
+        if (!o.link || typeof o.position !== "number" || !Number.isInteger(o.position) || o.position < 1) return null;
         let domain = "";
         try {
           domain = normaliseDomain(new URL(o.link).hostname);
         } catch {
-          continue;
+          return null;
         }
-        out.push({ position: (page - 1) * 10 + (o.position ?? 0), domain, url: o.link });
+        out.push({ position: (page - 1) * 10 + o.position, domain, url: o.link });
       }
     } catch {
-      return page === 1 ? null : out;
+      return null;
     }
   }
   return out;
