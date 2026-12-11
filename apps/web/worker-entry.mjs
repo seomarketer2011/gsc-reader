@@ -6,9 +6,7 @@ export * from "./.open-next/worker.js";
 const handlers = {
   fetch: worker.fetch,
   async scheduled(controller, env, ctx) {
-    // The only scheduled job left: collect finished rank-tracker tasks. It
-    // starts nothing, so no data is refreshed unless you ask for it in the
-    // app. /api/cron/daily still exists and can be POSTed by hand with the
+    // Collect rank-tracker tasks and process configured location follow-ups. /api/cron/daily still exists and can be POSTed by hand with the
     // CRON_SECRET header if a nightly GSC top-up is ever wanted again.
     const request = new Request(`https://gsc-reader.seomarketer2011.workers.dev/api/cron/ranks`, {
       method: "POST",

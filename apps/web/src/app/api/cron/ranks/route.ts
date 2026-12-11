@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { collectSerpResults, dataForSeoConfigured, getWatchedDomains } from "@/lib/engine/serp";
+import { postMissingLocations } from "@/lib/engine/rank-followups";
 import { getServiceClient } from "@/lib/supabase/server";
 
 export const maxDuration = 300;
 
 // Collect existing campaign runs and retry temporary provider failures at the
-// originally requested location. New campaign runs start from the dashboard.
+// originally requested location. Only explicitly configured follow-up campaigns post new tasks here.
 const PAGE = 1000;
 
 export async function POST(request: NextRequest) {
@@ -28,7 +29,17 @@ export async function POST(request: NextRequest) {
     for (const row of data ?? []) orgIds.add(row.organisation_id as string);
     if (!data || data.length < PAGE) break;
   }
-  if (orgIds.size === 0) return NextResponse.json({ summary: {} });
+  const { data: settings, error } = await service.from("rank_location_followups")
+    .select("result_campaign, campaigns!rank_location_followups_result_campaign_fkey(organisation_id)");
+  const destinations = new Map<string, string[]>();
+  for (const row of settings ?? []) {
+    const dest = row.campaigns as unknown as { organisation_id: string } | null;
+    if (!dest) continue;
+    const id = dest.organisation_id;
+    orgIds.add(id);
+    destinations.set(id, [...(destinations.get(id) ?? []), row.result_campaign]);
+  }
+  if (error) console.error("Loading alternate-location settings:", error.message);
 
   const summary: Record<string, string> = {};
   for (const orgId of orgIds) {
@@ -43,8 +54,13 @@ export async function POST(request: NextRequest) {
         250,
         new Set(keywordIdRows.map((r) => r.id)),
       );
-      if (collected || failed || remaining) {
-        summary[orgId.slice(0, 8)] = `collected ${collected}, failed ${failed}, in-flight ${remaining}`;
+      // Collect first, including orphaned submissions, before reserving new spend.
+      let posted = 0;
+      for (const destination of destinations.get(orgId) ?? []) {
+        posted += await postMissingLocations(service, orgId, destination);
+      }
+      if (collected || failed || remaining || posted) {
+        summary[orgId.slice(0, 8)] = `collected ${collected}, failed ${failed}, in-flight ${remaining}, alternate locations posted ${posted}`;
       }
     } catch (e) {
       summary[orgId.slice(0, 8)] = `ERROR: ${e instanceof Error ? e.message.slice(0, 150) : "failed"}`;

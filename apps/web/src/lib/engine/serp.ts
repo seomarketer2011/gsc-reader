@@ -533,6 +533,7 @@ export async function postSerpTasks(
   orgId: string,
   keywords: TrackedKeyword[],
   submissionAttempt = 0,
+  reservedFollowup = false,
 ): Promise<number> {
   let posted = 0;
   for (let i = 0; i < keywords.length; i += TASK_POST_BATCH) {
@@ -541,7 +542,7 @@ export async function postSerpTasks(
     // not kill a 2,000-keyword run halfway through posting.
     let data: { tasks?: { status_code?: number; status_message?: string; id?: string; data?: { tag?: string } }[] } | null = null;
     let lastError: Error | null = null;
-    for (let attempt = 0; attempt < 3 && !data; attempt++) {
+    for (let attempt = 0; attempt < (reservedFollowup ? 1 : 3) && !data; attempt++) {
       if (attempt > 0) await new Promise((r) => setTimeout(r, 1500 * attempt));
       try {
         const res = await fetch("https://api.dataforseo.com/v3/serp/google/organic/task_post", {
@@ -595,7 +596,7 @@ export async function postSerpTasks(
     }
     if (rejectedTemporarily.length) {
       await new Promise((resolve) => setTimeout(resolve, 1500 * (submissionAttempt + 1)));
-      posted += await postSerpTasks(service, orgId, rejectedTemporarily, submissionAttempt + 1);
+      posted += await postSerpTasks(service, orgId, rejectedTemporarily, submissionAttempt + 1, reservedFollowup);
     }
   }
   return posted;
