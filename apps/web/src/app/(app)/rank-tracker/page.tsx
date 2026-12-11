@@ -1587,8 +1587,17 @@ export default async function RankTrackerPage({
     : summarised;
 
   const checkedRows = qFiltered.filter((s) => s.check && !s.check.error);
+  const todayRows = checkedRows.filter((s) => s.check?.date === todayStr);
   const withHome = checkedRows.filter((s) => s.hasHome);
-  const homeTop10 = withHome.filter((s) => s.home && s.home.position <= 10).length;
+  const homeCheckedToday = withHome.filter((s) => s.check?.date === todayStr);
+  const homeRankTiles = [3, 10].map((cutoff) => {
+    const ranksWithin = (s: (typeof withHome)[number]) => !!s.home && s.home.position <= cutoff;
+    return {
+      cutoff,
+      latest: withHome.filter(ranksWithin).length,
+      today: homeCheckedToday.filter(ranksWithin).length,
+    };
+  });
   const homeMissing = withHome.filter((s) => !s.home).length;
   const overlapRows = checkedRows.filter((s) => s.overlap.length > 0).length;
 
@@ -1680,7 +1689,7 @@ export default async function RankTrackerPage({
               Export CSV{q || view !== "all" ? " (filtered)" : ""}
             </a>
           )}
-          <RankCheckButton keywordCount={keywords.length} campaignId={campaignId} />
+          <RankCheckButton key={campaignId} keywordCount={keywords.length} campaignId={campaignId} inFlight={inFlight} />
         </span>
       </PageHeader>
 
@@ -1750,8 +1759,8 @@ export default async function RankTrackerPage({
             at DataForSEO.
           </span>{" "}
           <span className="text-ink-2">
-            Results land here as they finish (refresh the page to see the latest) — collection
-            continues automatically every few minutes even if you leave or close the tab.
+            This page refreshes while checks are queued. Each keyword shows its latest check,
+            including its previous result until a new check arrives.
           </span>
         </Card>
       )}
@@ -1815,19 +1824,22 @@ export default async function RankTrackerPage({
       })()}
 
       {keywords.length > 0 && (
-        <div className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-5">
           <StatTile
             label={q ? `Keywords matching “${q}”` : "Keywords tracked"}
             value={String(qFiltered.length)}
-            detail={q ? `${checkedRows.length} checked · of ${keywords.length} total` : `${checkedRows.length} checked`}
+            detail={`${todayRows.length} checked today (UTC) · ${checkedRows.length - todayRows.length} showing earlier checks`}
           />
-          <StatTile
-            label="Home site in top 10"
-            value={withHome.length ? `${homeTop10} / ${withHome.length}` : "—"}
-            detail="town's own site ranking"
-          />
-          <StatTile label="Home site not ranking" value={String(homeMissing)} detail="absent from returned organic results" />
-          <StatTile label="Keywords with overlap" value={String(overlapRows)} detail="other campaign sites in the SERP" />
+          {homeRankTiles.map(({ cutoff, latest, today }) => (
+            <StatTile
+              key={cutoff}
+              label={`Home site in top ${cutoff}`}
+              value={withHome.length ? `${latest} / ${withHome.length}` : "—"}
+              detail={`Latest checks · Today (UTC): ${today} of ${homeCheckedToday.length}`}
+            />
+          ))}
+          <StatTile label="Home site not ranking" value={String(homeMissing)} detail={`${homeCheckedToday.filter((s) => !s.home).length} missing in today’s checks`} />
+          <StatTile label="Keywords with overlap" value={String(overlapRows)} detail={`${todayRows.filter((s) => s.overlap.length > 0).length} with overlap in today’s checks`} />
         </div>
       )}
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 
 // Drives the queue-based rank check for ONE campaign: the first call posts
@@ -10,14 +10,32 @@ import { useRouter } from "next/navigation";
 export function RankCheckButton({
   keywordCount,
   campaignId,
+  inFlight,
 }: {
   keywordCount: number;
   campaignId: string;
+  inFlight: number;
 }) {
   const router = useRouter();
   const [state, setState] = useState<"idle" | "running" | "done" | "error">("idle");
   const [message, setMessage] = useState("");
   const cancelled = useRef(false);
+
+  useEffect(() => () => { cancelled.current = true; }, []);
+
+  // A reopened tab can observe cron collection without posting new tasks.
+  useEffect(() => {
+    if (inFlight === 0 || state === "running") return;
+    const refresh = () => {
+      if (document.visibilityState === "visible") router.refresh();
+    };
+    const timer = window.setInterval(refresh, 15000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [inFlight, state, router]);
 
   async function run() {
     setState("running");
@@ -25,6 +43,7 @@ export function RankCheckButton({
     cancelled.current = false;
     try {
       let softFailures = 0;
+      let lastChecked: number | undefined;
       for (let i = 0; i < 400; i++) {
         if (cancelled.current) return;
         const res = await fetch("/api/rank-tracker/run", {
@@ -52,6 +71,7 @@ export function RankCheckButton({
         }
         softFailures = 0;
         if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
+        if (cancelled.current) return;
         if (data.done) {
           setState("done");
           setMessage(`All ${data.total} keywords checked.`);
@@ -62,7 +82,8 @@ export function RankCheckButton({
           `${data.checked} of ${data.total} collected · ${data.processing} processing…`,
         );
         // Stream results onto the dashboard as they land.
-        if (i % 3 === 2) router.refresh();
+        if (data.checked !== lastChecked || i % 3 === 2) router.refresh();
+        lastChecked = data.checked;
         // Results arrive over a few minutes — poll gently, not in a tight loop.
         await new Promise((r) => setTimeout(r, 5000));
       }
